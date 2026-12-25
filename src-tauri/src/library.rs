@@ -221,7 +221,13 @@ impl Library {
     pub fn folders(&self) -> Vec<String> {
         let c = self.conn.lock();
         let mut st = c.prepare("SELECT path FROM folders ORDER BY path").unwrap();
-        st.query_map([], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect()
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            // Downloads is never a library search folder (files picked from it
+            // individually still import; the folder just isn't scanned/listed).
+            .filter(|f| !is_downloads_folder(Path::new(f)))
+            .collect()
     }
 
     /// Import any mix of files and folders (folders are scanned recursively).
@@ -240,6 +246,9 @@ impl Library {
 
     /// Scan a folder recursively, add new files. Returns number of tracks added.
     pub fn add_folder(&self, folder: &Path) -> Result<usize> {
+        if is_downloads_folder(folder) {
+            return Ok(0); // not a search folder: never registered or scanned (originals untouched)
+        }
         self.conn.lock().execute("INSERT OR IGNORE INTO folders(path) VALUES (?1)", [folder.to_string_lossy()])?;
         let mut added = 0;
         let files: Vec<PathBuf> = walkdir::WalkDir::new(folder)
@@ -763,4 +772,46 @@ fn read_tags(p: &Path) -> Tags {
         }
     }
     t
+}
+
+/// The user's home folder (Windows GUI processes have no HOME).
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    let win = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let unix = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    (if cfg!(target_os = "windows") { win } else { unix }).map(PathBuf::from)
+}
+
+/// `<home>/Downloads` — deliberately not a Waddle search folder.
+pub(crate) fn is_downloads_folder(p: &Path) -> bool {
+    match home_dir() {
+        Some(home) => is_downloads_folder_in(p, &home),
+        None => false,
+    }
+}
+
+fn is_downloads_folder_in(p: &Path, home: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string()
+    }
+    let (a, dl) = (norm(p), norm(&home.join("Downloads")));
+    if cfg!(target_os = "windows") {
+        a.eq_ignore_ascii_case(&dl)
+    } else {
+        a == dl
+    }
+}
+
+#[cfg(test)]
+mod downloads_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_home_downloads_folder_is_excluded() {
+        let home = Path::new("Users/test");
+        assert!(is_downloads_folder_in(Path::new("Users/test/Downloads"), home));
+        assert!(is_downloads_folder_in(Path::new("Users/test/Downloads/"), home));
+        assert!(!is_downloads_folder_in(Path::new("Users/test/Music"), home));
+        assert!(!is_downloads_folder_in(Path::new("Users/test/Music/Downloads"), home));
+        assert!(!is_downloads_folder_in(Path::new("Users/other/Downloads"), home));
+    }
 }

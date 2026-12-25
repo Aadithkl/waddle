@@ -764,6 +764,8 @@ impl Core {
 
     /// Add an Audius track to the library and wait until it's streamed and analyzed.
     pub fn audius_add(self: &Arc<Self>, t: crate::audius::AudiusTrack) -> Result<i64> {
+        let mut t = t;
+        t.genre = transition_genre(&t.genre, t.duration);
         let id = self.lib.add_audius(&t)?;
         self.add_and_wait_ready(id, &t.title, "Audius", 90)
     }
@@ -790,7 +792,70 @@ impl Core {
             }
             let _ = self.app.emit("library://changed", ());
         }
+        self.save_transition_sample(id);
         Ok(id)
+    }
+
+    /// Short streamed tracks (<15 s) are transition samples: also save a copy of
+    /// the audio into ~/Music/Waddle/Transition samples/ so they live in one
+    /// folder next to the recordings (the streamed original is untouched).
+    fn save_transition_sample(&self, id: i64) {
+        let Some(t) = self.lib.track(id) else { return };
+        if !is_transition_duration(t.duration) {
+            return;
+        }
+        let fetched: Result<(std::sync::Arc<Vec<u8>>, String)> = if let Some(x) = t.path.strip_prefix(crate::audius::SCHEME) {
+            crate::audius::fetch_audio(x).map(|b| (b, "mp3".into()))
+        } else if let Some(x) = t.path.strip_prefix(crate::ia::SCHEME) {
+            let ext = x.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or_else(|| "mp3".into());
+            crate::ia::fetch_audio(x).map(|b| (b, ext))
+        } else if let Some(x) = t.path.strip_prefix(crate::jam::SCHEME) {
+            crate::jam::fetch_audio_ext(x)
+        } else if let Some(x) = t.path.strip_prefix(crate::youtube::SCHEME) {
+            crate::youtube::fetch_audio(x).map(|b| (b, "mp3".into()))
+        } else {
+            return;
+        };
+        let (bytes, ext) = match fetched {
+            Ok(v) => v,
+            Err(e) => {
+                self.log("error", format!("Couldn't save transition sample {}: {e}", t.title));
+                return;
+            }
+        };
+        let Ok(dir) = transitions_dir() else { return };
+        let combined = if t.artist.is_empty() { t.title.clone() } else { format!("{} - {}", t.artist, t.title) };
+        let stem = sanitize_file_stem(&combined);
+        let mut dest = dir.join(format!("{stem}.{ext}"));
+        let mut n = 2;
+        while dest.exists() {
+            if std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == bytes.len() as u64 {
+                return; // same sample already saved
+            }
+            dest = dir.join(format!("{stem} ({n}).{ext}"));
+            n += 1;
+        }
+        match std::fs::write(&dest, &*bytes) {
+            Ok(()) => self.log("system", format!("Transition sample saved to ~/Music/Waddle/Transition samples/{}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())),
+            Err(e) => self.log("error", format!("Couldn't save transition sample {}: {e}", t.title)),
+        }
+    }
+
+    /// The Transition samples folder and its audio files (for the sampler tool).
+    pub fn transition_samples(&self) -> (PathBuf, Vec<String>) {
+        let dir = transitions_dir_path().unwrap_or_default();
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && decode::AUDIO_EXTENSIONS.iter().any(|x| p.extension().map(|e| e.eq_ignore_ascii_case(x)).unwrap_or(false)))
+                    .map(|p| p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        (dir, files)
     }
 
     pub fn ia_search(&self, query: &str, limit: usize, min_seconds: f64) -> Result<Vec<crate::ia::IaTrack>> {
@@ -804,7 +869,7 @@ impl Core {
     /// Add an Internet Archive file to the library and wait until it's streamed and analyzed.
     pub fn ia_add(self: &Arc<Self>, t: crate::ia::IaTrack) -> Result<i64> {
         let comment = format!("Internet Archive · {} · {}", t.license.as_deref().unwrap_or("see page"), t.url);
-        let id = self.lib.add_stream(&format!("{}{}", crate::ia::SCHEME, crate::ia::raw_id(&t.id)), &t.title, &t.artist, "Internet Archive", &t.genre, &comment, t.duration)?;
+        let id = self.lib.add_stream(&format!("{}{}", crate::ia::SCHEME, crate::ia::raw_id(&t.id)), &t.title, &t.artist, "Internet Archive", &transition_genre(&t.genre, t.duration), &comment, t.duration)?;
         self.add_and_wait_ready(id, &t.title, "the Internet Archive", 90)
     }
 
@@ -819,7 +884,7 @@ impl Core {
     /// Add a Jamendo track to the library and wait until it's streamed and analyzed.
     pub fn jam_add(self: &Arc<Self>, t: crate::jam::JamTrack) -> Result<i64> {
         let comment = format!("Jamendo · {} · {}", t.license.as_deref().unwrap_or("see page"), t.url);
-        let id = self.lib.add_stream(&format!("{}{}", crate::jam::SCHEME, crate::jam::raw_id(&t.id)), &t.title, &t.artist, "Jamendo", &t.genre, &comment, t.duration)?;
+        let id = self.lib.add_stream(&format!("{}{}", crate::jam::SCHEME, crate::jam::raw_id(&t.id)), &t.title, &t.artist, "Jamendo", &transition_genre(&t.genre, t.duration), &comment, t.duration)?;
         self.add_and_wait_ready(id, &t.title, "Jamendo", 90)
     }
 
@@ -837,7 +902,7 @@ impl Core {
             bail!("bad duration for {}", t.title);
         }
         let comment = format!("YouTube · {}", t.url);
-        let id = self.lib.add_stream(&format!("{}{}", crate::youtube::SCHEME, crate::youtube::raw_id(&t.id)), &t.title, &t.artist, "YouTube", &t.genre, &comment, t.duration)?;
+        let id = self.lib.add_stream(&format!("{}{}", crate::youtube::SCHEME, crate::youtube::raw_id(&t.id)), &t.title, &t.artist, "YouTube", &transition_genre(&t.genre, t.duration), &comment, t.duration)?;
         self.add_and_wait_ready(id, &t.title, "YouTube", 330)
     }
 
@@ -1382,7 +1447,13 @@ impl Core {
             Slot { name: n.clone(), source: Source::Builtin { name: n }, gain: 0.8, looped: false, sync: true }
         } else if let Some(p) = file {
             let name = std::path::Path::new(&p).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "Sample".into());
-            Slot { name, source: Source::File { path: p }, gain: 0.8, looped: false, sync: false }
+            // a short sample picked from Downloads is copied into the Transition
+            // samples folder (the original is kept, never deleted)
+            let stored = self.copy_transition_sample_from_downloads(&p).unwrap_or_else(|e| {
+                self.log("error", format!("Couldn't copy transition sample: {e}"));
+                p.clone()
+            });
+            Slot { name, source: Source::File { path: stored }, gain: 0.8, looped: false, sync: false }
         } else {
             bail!("nothing to put in the slot");
         };
@@ -1391,6 +1462,39 @@ impl Core {
         self.sampler.lock()[slot] = Some(s);
         self.sampler_save();
         Ok(msg)
+    }
+
+    /// If `p` is a <15 s audio file sitting in Downloads, copy it into the
+    /// Transition samples folder and return the copy's path (original kept).
+    /// Anything else is returned unchanged.
+    fn copy_transition_sample_from_downloads(&self, p: &str) -> Result<String> {
+        let src = std::path::Path::new(p);
+        let parent = src.parent().unwrap_or_else(|| std::path::Path::new(""));
+        if !crate::library::is_downloads_folder(parent) {
+            return Ok(p.to_string());
+        }
+        let ext = src.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !decode::AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+            return Ok(p.to_string());
+        }
+        if !is_transition_duration(decode::load(p)?.duration()) {
+            return Ok(p.to_string());
+        }
+        let dir = transitions_dir()?;
+        let stem = sanitize_file_stem(&src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Sample".into()));
+        let mut dest = dir.join(format!("{stem}.{ext}"));
+        let mut n = 2;
+        while dest.exists() {
+            if std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) == std::fs::metadata(src).map(|m| m.len()).unwrap_or(0) {
+                self.log("system", format!("Transition sample already in ~/Music/Waddle/Transition samples/{}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
+                return Ok(dest.to_string_lossy().to_string());
+            }
+            dest = dir.join(format!("{stem} ({n}).{ext}"));
+            n += 1;
+        }
+        std::fs::copy(src, &dest)?;
+        self.log("system", format!("Copied transition sample to ~/Music/Waddle/Transition samples/{} (original kept)", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
+        Ok(dest.to_string_lossy().to_string())
     }
 
     /// Grab `beats` beats of the song on a deck, from the beat it's on, into a slot as a loop.
@@ -2838,15 +2942,55 @@ fn brief_has_genre(b: &str) -> bool {
     ["house", "edm", "techno", "trance", "dnb", "drum", "jungle", "dubstep", "trap", "hip hop", "disco", "garage", "festival", "big room", "progressive", "electro", "pop", "afro", "reggaeton"].iter().any(|w| b.contains(w))
 }
 
+/// Tracks shorter than this are transition samples (risers, impacts, stings…).
+pub const TRANSITION_MAX_SECS: f64 = 15.0;
+/// Genre tag marking transition samples in the library.
+pub const TRANSITION_GENRE: &str = "Transition sample";
+
+pub fn is_transition_duration(d: f64) -> bool {
+    d > 0.0 && d < TRANSITION_MAX_SECS
+}
+
+/// Genre for a streamed track: short ones are marked as transition samples
+/// (original genre kept after the marker); long ones keep their genre.
+pub fn transition_genre(genre: &str, duration: f64) -> String {
+    if !is_transition_duration(duration) {
+        return genre.to_string();
+    }
+    let g = genre.trim();
+    if g.is_empty() || g.eq_ignore_ascii_case(TRANSITION_GENRE) {
+        TRANSITION_GENRE.into()
+    } else if g.to_lowercase().contains("transition sample") {
+        g.to_string()
+    } else {
+        format!("{TRANSITION_GENRE} · {g}")
+    }
+}
+
+/// One folder for every transition sample: ~/Music/Waddle/Transition samples.
+fn transitions_dir_path() -> Result<PathBuf> {
+    let home = crate::library::home_dir().ok_or_else(|| anyhow!("no home folder"))?;
+    Ok(home.join("Music").join("Waddle").join("Transition samples"))
+}
+
+fn transitions_dir() -> Result<PathBuf> {
+    let dir = transitions_dir_path()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// A filesystem-safe file stem: no path separators or Windows-illegal chars,
+/// whitespace collapsed, capped.
+fn sanitize_file_stem(s: &str) -> String {
+    let cleaned: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect();
+    let joined: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = joined.chars().take(100).collect::<String>().trim_end().to_string();
+    if capped.is_empty() { "transition-sample".into() } else { capped }
+}
+
 /// ~/Music/Waddle/Recordings/Waddle mix <date time>.<ext> (folder created).
 fn recording_path(ext: &str) -> Result<PathBuf> {
-    let home = if cfg!(target_os = "windows") {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) // Windows GUI processes have no HOME; MSYS shells may set a bogus one
-    } else {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    }
-    .map(PathBuf::from)
-    .ok_or_else(|| anyhow!("no home folder"))?;
+    let home = crate::library::home_dir().ok_or_else(|| anyhow!("no home folder"))?;
     let dir = home.join("Music").join("Waddle").join("Recordings");
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("Waddle mix {}.{ext}", stamp_now())))
@@ -2900,5 +3044,37 @@ mod audius_genre_tests {
         assert_eq!(super::audius_genre("deep house"), "Deep House");
         assert_eq!(super::audius_genre("House"), "House");
         assert_eq!(super::audius_genre(""), "");
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    #[test]
+    fn short_durations_are_transition_samples() {
+        assert!(is_transition_duration(0.5));
+        assert!(is_transition_duration(14.9));
+        assert!(!is_transition_duration(15.0));
+        assert!(!is_transition_duration(180.0));
+        assert!(!is_transition_duration(0.0));
+        assert!(!is_transition_duration(-3.0));
+    }
+
+    #[test]
+    fn genre_is_marked_only_for_short_tracks() {
+        assert_eq!(transition_genre("House", 10.0), "Transition sample · House");
+        assert_eq!(transition_genre("", 10.0), "Transition sample");
+        assert_eq!(transition_genre("House", 200.0), "House");
+        assert_eq!(transition_genre(TRANSITION_GENRE, 10.0), "Transition sample");
+        assert_eq!(transition_genre("transition sample · House", 10.0), "transition sample · House");
+    }
+
+    #[test]
+    fn file_stems_are_sanitized() {
+        assert_eq!(sanitize_file_stem("A/B: C?"), "A B C");
+        assert_eq!(sanitize_file_stem("  hello   world "), "hello world");
+        assert_eq!(sanitize_file_stem(""), "transition-sample");
+        assert_eq!(sanitize_file_stem("///"), "transition-sample");
     }
 }
