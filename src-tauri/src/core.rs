@@ -823,6 +823,24 @@ impl Core {
         self.add_and_wait_ready(id, &t.title, "Jamendo", 90)
     }
 
+    pub fn yt_search(&self, query: &str, limit: usize, min_seconds: f64) -> Result<Vec<crate::youtube::YtTrack>> {
+        let mut res = crate::youtube::search_min(query, limit, min_seconds)?;
+        for t in &mut res {
+            t.track_id = self.lib.stream_track_id(&format!("{}{}", crate::youtube::SCHEME, crate::youtube::raw_id(&t.id)));
+        }
+        Ok(res)
+    }
+
+    /// Add a YouTube video's audio to the library and wait until it's streamed and analyzed.
+    pub fn yt_add(self: &Arc<Self>, t: crate::youtube::YtTrack) -> Result<i64> {
+        if !(0.0..=crate::youtube::MAX_SECONDS).contains(&t.duration) {
+            bail!("bad duration for {}", t.title);
+        }
+        let comment = format!("YouTube · {}", t.url);
+        let id = self.lib.add_stream(&format!("{}{}", crate::youtube::SCHEME, crate::youtube::raw_id(&t.id)), &t.title, &t.artist, "YouTube", &t.genre, &comment, t.duration)?;
+        self.add_and_wait_ready(id, &t.title, "YouTube", 330)
+    }
+
     // ------------------------------------------------------------ deck queues
 
     /// Add a whole track (no bars) or a bar range to a deck's own queue.

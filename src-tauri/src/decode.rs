@@ -99,6 +99,9 @@ pub fn load(path: &str) -> Result<Decoded> {
         }
         return Err(last_err.unwrap_or_else(|| anyhow!("couldn't stream from Jamendo")));
     }
+    if let Some(id) = path.strip_prefix(crate::youtube::SCHEME) {
+        return decode_bytes(fetch_stream(|| crate::youtube::fetch_audio(id))?, "mp3");
+    }
     decode_file(Path::new(path))
 }
 

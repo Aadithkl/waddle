@@ -499,6 +499,8 @@ export const api = {
   iaSearch: (query: string, minSeconds = 30) => invoke<AudiusTrack[]>("ia_search", { query, minSeconds }),
   iaAdd: (track: AudiusTrack) => invoke<number>("ia_add", { track }),
   jamSearch: (query: string, minSeconds = 30) => invoke<AudiusTrack[]>("jam_search", { query, minSeconds }),
+  ytSearch: (query: string, minSeconds = 30) => invoke<AudiusTrack[]>("yt_search", { query, minSeconds }),
+  ytAdd: (track: AudiusTrack) => invoke<number>("yt_add", { track }),
   jamAdd: (track: AudiusTrack) => invoke<number>("jam_add", { track }),
   aiCursorAlive: () => invoke<void>("ai_cursor_alive"),
   makeStems: (

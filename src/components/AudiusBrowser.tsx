@@ -83,9 +83,9 @@ export function AudiusBrowser() {
           </button>
         )}
         <div className="browser-count">{loading ? "searching…" : shownFor ? `${results.length} on ${srcTab === "all" ? "all sources" : srcTab === "ia" ? "archive.org" : srcTab === "jam" ? "Jamendo" : srcTab === "yt" ? "YouTube" : "Audius"}` : ""}</div>
-        {(["all", "audius", "ia", "jam"] as const).map((s) => (
+        {(["all", "audius", "ia", "jam", "yt"] as const).map((s) => (
           <button key={s} className="genre-chip" aria-pressed={srcTab === s} data-ai={`src-${s}`} style={srcTab === s ? { background: "var(--accent)", color: "#fff" } : undefined} onClick={() => { useStore.setState({ audiusSrc: s }); searchAudius("", true, s === "all" ? "audius" : s); }}>
-            {s === "all" ? "All sources" : s === "audius" ? "Audius" : s === "ia" ? "Archive.org" : "Jamendo"}
+            {s === "all" ? "All sources" : s === "audius" ? "Audius" : s === "ia" ? "Archive.org" : s === "yt" ? "YouTube" : "Jamendo"}
           </button>
         ))}
         {srcTab !== "audius" && (

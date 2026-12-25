@@ -4,6 +4,7 @@ mod artwork;
 pub mod audius;
 pub mod ia;
 pub mod jam;
+pub mod youtube;
 pub mod stems;
 pub mod lyrics;
 pub mod analysis;
@@ -739,6 +740,19 @@ async fn jam_add(core: CoreState<'_>, track: jam::JamTrack) -> Result<i64, Strin
 }
 
 #[tauri::command]
+async fn yt_search(core: CoreState<'_>, query: String, min_seconds: Option<f64>) -> Result<Vec<youtube::YtTrack>, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.yt_search(&query, 40, min_seconds.unwrap_or(30.0))).await.map_err(err)?.map_err(err)
+}
+
+/// Add a YouTube video's audio to the library; resolves once it's analyzed (with its library id).
+#[tauri::command]
+async fn yt_add(core: CoreState<'_>, track: youtube::YtTrack) -> Result<i64, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.yt_add(track)).await.map_err(err)?.map_err(err)
+}
+
+#[tauri::command]
 fn ai_cursor_alive(core: CoreState) {
     *core.cursor_alive.lock() = Some(std::time::Instant::now());
 }
@@ -1254,6 +1268,8 @@ pub fn run() {
             ia_add,
             jam_search,
             jam_add,
+            yt_search,
+            yt_add,
             get_artwork,
             deck_queue_add,
             deck_queue_remove,

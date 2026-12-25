@@ -57,6 +57,11 @@ pub fn get(path: &str) -> Option<String> {
         }
     } else if let Some(id) = path.strip_prefix("ia://") {
         ia_artwork_url(id)
+    } else if let Some(id) = path.strip_prefix("yt://") {
+        match id.split('/').next().filter(|s| !s.is_empty()) {
+            Some(vid) => Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+            None => None,
+        }
     } else if let Some(id) = path.strip_prefix("jam://") {
         match crate::jam::track(id) {
             Ok(t) => t.artwork,

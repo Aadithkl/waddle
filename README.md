@@ -12,7 +12,7 @@ What v1.1 adds on Windows (all changes are `cfg`-guarded so the macOS paths stay
 
 - **Native Windows build** (Tauri 2 + WebView2): WASAPI audio through `cpal`, WinMM MIDI, SQLite library and settings in `%APPDATA%\app.djpenguin.desktop\` (the app log is `waddle.log` there).
 - **Four AI providers** (see below): Claude Code, OpenCode, OpenAI API, OpenAI-compatible endpoint.
-- **Free sources** (see below): Audius, Internet Archive, Jamendo — searched together in one "All sources" tab.
+- **Free sources** (see below): Audius, Internet Archive, Jamendo, YouTube — searched together in one "All sources" tab.
 - **Lyrics** on Windows via faster-whisper (CPU int8) instead of MLX (Apple silicon only).
 - **Visualizer video export** (REC → video) with a pure-Rust renderer; FFmpeg encodes the frames and muxes the audio.
 - **Sampler from files**: sampler pads can load audio files (transitions, risers, impacts, air horns…) via Preferences / MCP `sampler` assign with `file`, and the AI can assign them while planning.
@@ -25,11 +25,11 @@ pnpm install
 pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.0_x64-setup.exe
 ```
 
-Prerequisites for the full feature set on Windows: the WebView2 runtime (built into Windows 11), [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`) for video export and streaming, one AI (OpenCode, Claude Code, or an OpenAI / OpenAI-compatible key) for the AI DJ, and a free `JAMENDO_CLIENT_ID` for Jamendo (devportal.jamendo.com).
+Prerequisites for the full feature set on Windows: the WebView2 runtime (built into Windows 11), [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`) for video export and streaming, [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip install yt-dlp`) for YouTube, one AI (OpenCode, Claude Code, or an OpenAI / OpenAI-compatible key) for the AI DJ, and a free `JAMENDO_CLIENT_ID` for Jamendo (devportal.jamendo.com).
 
 Known Windows limits: Logos radio setup is refused because the Booth modules are only published for macOS/Linux upstream (`logosctl` itself has a Windows build); live streaming on Windows is audio-only (Icecast) — video streaming stays macOS-only.
 
-The app hosts the MCP server on `http://127.0.0.1:7337/mcp` and starts OpenCode and ffmpeg on demand.
+The app hosts the MCP server on `http://127.0.0.1:7337/mcp` and starts OpenCode, yt-dlp and ffmpeg on demand.
 
 ## AI providers
 
@@ -45,7 +45,7 @@ The two API providers run Waddle's own tool-calling loop: Waddle sends the DJ sy
 
 ## Free music sources
 
-The **Free sources** browser searches Audius, the Internet Archive and Jamendo (needs a free `JAMENDO_CLIENT_ID` env var) — one search, all sources, results stream in as each answers. Tracks stream into memory for the session (library rows keep the metadata and analysis), and the AI can search and queue them with the `search_*` / `add_from_*` MCP tools.
+The **Free sources** browser searches Audius, the Internet Archive, Jamendo (needs a free `JAMENDO_CLIENT_ID` env var) and YouTube (audio extracted with yt-dlp) — one search, all sources, results stream in as each answers. Tracks from all four stream into memory for the session (library rows keep the metadata and analysis), and the AI can search and queue them with the `search_*` / `add_from_*` MCP tools.
 
 ## Run from source
 
