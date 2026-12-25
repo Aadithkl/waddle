@@ -356,9 +356,9 @@ export type AudiusTrack = {
 
 
 /** Display name for streamed-source library rows (audius://, ia://, jam://, yt:// paths), else null.
- *  Sub-15s streamed tracks are transition samples and badge as such. */
+ *  Sub-30s streamed tracks are transition samples and badge as such. */
 export const streamSrc = (t: { path: string; duration?: number } | undefined | null): string | null =>
-  !t ? null : t.duration != null && t.duration > 0 && t.duration < 15 && /^(audius|ia|jam|yt):\/\//.test(t.path) ? "Transition sample" : t.path.startsWith("audius://") ? "Audius" : t.path.startsWith("ia://") ? "Archive.org" : t.path.startsWith("yt://") ? "YouTube" : t.path.startsWith("jam://") ? "Jamendo" : null;
+  !t ? null : t.duration != null && t.duration > 0 && t.duration < 30 && /^(audius|ia|jam|yt):\/\//.test(t.path) ? "Transition sample" : t.path.startsWith("audius://") ? "Audius" : t.path.startsWith("ia://") ? "Archive.org" : t.path.startsWith("yt://") ? "YouTube" : t.path.startsWith("jam://") ? "Jamendo" : null;
 /** "vocals" / "instrumental" for stem tracks, else null. */
 export const stemPart = (t: { path: string } | undefined | null) =>
   t?.path.startsWith("stem://") ? (t.path.split("/")[3]?.split("?")[0] as "vocals" | "instrumental") : null;

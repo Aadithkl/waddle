@@ -796,7 +796,7 @@ impl Core {
         Ok(id)
     }
 
-    /// Short streamed tracks (<15 s) are transition samples: also save a copy of
+    /// Short streamed tracks (<30 s) are transition samples: also save a copy of
     /// the audio into ~/Music/Waddle/Transition samples/ so they live in one
     /// folder next to the recordings (the streamed original is untouched).
     fn save_transition_sample(&self, id: i64) {
@@ -1514,8 +1514,9 @@ impl Core {
         Ok(msg)
     }
 
-    /// If `p` is a <15 s audio file sitting in Downloads, copy it into the
-    /// Transition samples folder and return the copy's path (original kept).
+    /// If `p` is an audio file sitting in Downloads, copy it into the
+    /// Transition samples folder (any length — an explicit pad pick is a
+    /// sample by intent) and return the copy's path (original kept).
     /// Anything else is returned unchanged.
     fn copy_transition_sample_from_downloads(&self, p: &str) -> Result<String> {
         let src = std::path::Path::new(p);
@@ -1525,9 +1526,6 @@ impl Core {
         }
         let ext = src.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if !decode::AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-            return Ok(p.to_string());
-        }
-        if !is_transition_duration(decode::load(p)?.duration()) {
             return Ok(p.to_string());
         }
         let dir = transitions_dir()?;
@@ -2995,8 +2993,10 @@ fn brief_has_genre(b: &str) -> bool {
     ["house", "edm", "techno", "trance", "dnb", "drum", "jungle", "dubstep", "trap", "hip hop", "disco", "garage", "festival", "big room", "progressive", "electro", "pop", "afro", "reggaeton"].iter().any(|w| b.contains(w))
 }
 
-/// Tracks shorter than this are transition samples (risers, impacts, stings…).
-pub const TRANSITION_MAX_SECS: f64 = 15.0;
+/// Auto-filed transition samples are shorter than this (risers, impacts,
+/// stings…; also the sampler pads' 30 s cap). Longer files can still become
+/// samples when explicitly picked for a pad — tagging is not duration-strict.
+pub const TRANSITION_MAX_SECS: f64 = 30.0;
 /// Genre tag marking transition samples in the library.
 pub const TRANSITION_GENRE: &str = "Transition sample";
 
@@ -3063,8 +3063,9 @@ fn embed_transition_tags(path: &std::path::Path, title: &str, artist: &str, sour
         tag.set_artist(artist.to_string());
     }
     tag.set_album("Waddle Transition Samples".to_string());
+    // files in the samples folder are samples by intent, whatever their length
     tag.set_genre(transition_genre(&cur_genre, 1.0));
-    let marker = format!("Waddle transition sample (<15s) · {source}");
+    let marker = format!("Waddle transition sample · {source}");
     if !cur_comment.contains("Waddle transition sample") {
         tag.set_comment(if cur_comment.trim().is_empty() { marker } else { format!("{cur_comment} · {marker}") });
     }
@@ -3139,7 +3140,9 @@ mod transition_tests {
     fn short_durations_are_transition_samples() {
         assert!(is_transition_duration(0.5));
         assert!(is_transition_duration(14.9));
-        assert!(!is_transition_duration(15.0));
+        assert!(is_transition_duration(15.0));
+        assert!(is_transition_duration(29.9));
+        assert!(!is_transition_duration(30.0));
         assert!(!is_transition_duration(180.0));
         assert!(!is_transition_duration(0.0));
         assert!(!is_transition_duration(-3.0));
