@@ -836,7 +836,21 @@ impl Core {
             n += 1;
         }
         match std::fs::write(&dest, &*bytes) {
-            Ok(()) => self.log("system", format!("Transition sample saved to ~/Music/Waddle/Transition samples/{}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())),
+            Ok(()) => {
+                let src_label = if t.path.starts_with(crate::audius::SCHEME) {
+                    "Audius"
+                } else if t.path.starts_with(crate::ia::SCHEME) {
+                    "Internet Archive"
+                } else if t.path.starts_with(crate::jam::SCHEME) {
+                    "Jamendo"
+                } else {
+                    "YouTube"
+                };
+                if let Err(e) = embed_transition_tags(&dest, &t.title, &t.artist, src_label) {
+                    self.log("error", format!("Couldn't tag transition sample {}: {e}", t.title));
+                }
+                self.log("system", format!("Transition sample saved to ~/Music/Waddle/Transition samples/{}", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
+            }
             Err(e) => self.log("error", format!("Couldn't save transition sample {}: {e}", t.title)),
         }
     }
@@ -856,6 +870,42 @@ impl Core {
             .unwrap_or_default();
         files.sort();
         (dir, files)
+    }
+
+    /// Transition-sample files with their embedded metadata (title / artist /
+    /// genre / album / duration), for the sampler tool's list action — so the
+    /// AI can tell what each file is without opening it.
+    pub fn transition_sample_files(&self) -> Vec<serde_json::Value> {
+        use lofty::prelude::*;
+        let (dir, files) = self.transition_samples();
+        files
+            .iter()
+            .map(|f| {
+                let p = dir.join(f);
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+                let (mut title, mut artist, mut genre, mut album, mut duration) = (stem.clone(), String::new(), String::new(), String::new(), 0.0);
+                if let Ok(tagged) = lofty::read_from_path(&p) {
+                    duration = (tagged.properties().duration().as_secs_f64() * 10.0).round() / 10.0;
+                    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+                        if let Some(v) = tag.title() {
+                            title = v.to_string();
+                        }
+                        artist = tag.artist().map(|s| s.to_string()).unwrap_or_default();
+                        genre = tag.genre().map(|s| s.to_string()).unwrap_or_default();
+                        album = tag.album().map(|s| s.to_string()).unwrap_or_default();
+                    }
+                }
+                if artist.is_empty() {
+                    if let Some((a, t)) = stem.split_once(" - ") {
+                        artist = a.trim().to_string();
+                        if title == stem {
+                            title = t.trim().to_string();
+                        }
+                    }
+                }
+                serde_json::json!({"file": f, "title": title, "artist": artist, "genre": genre, "album": album, "duration": duration})
+            })
+            .collect()
     }
 
     pub fn ia_search(&self, query: &str, limit: usize, min_seconds: f64) -> Result<Vec<crate::ia::IaTrack>> {
@@ -1493,6 +1543,9 @@ impl Core {
             n += 1;
         }
         std::fs::copy(src, &dest)?;
+        if let Err(e) = embed_transition_tags(&dest, &stem, "", "Downloads") {
+            self.log("error", format!("Couldn't tag transition sample copy: {e}"));
+        }
         self.log("system", format!("Copied transition sample to ~/Music/Waddle/Transition samples/{} (original kept)", dest.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
         Ok(dest.to_string_lossy().to_string())
     }
@@ -2988,6 +3041,37 @@ fn sanitize_file_stem(s: &str) -> String {
     if capped.is_empty() { "transition-sample".into() } else { capped }
 }
 
+/// Embed transition-sample metadata into a saved file so anything reading the
+/// file (Waddle's library import, the sampler list, other players/tools) can
+/// tell what it is: title/artist (filled only when missing, existing tags win),
+/// album, the transition-sample genre mark, and a comment naming the source.
+/// Best effort by caller: formats lofty can't tag return an error.
+fn embed_transition_tags(path: &std::path::Path, title: &str, artist: &str, source: &str) -> Result<()> {
+    use lofty::prelude::*;
+    let mut tagged = lofty::read_from_path(path)?;
+    if tagged.primary_tag_mut().is_none() {
+        let tt = tagged.primary_tag_type();
+        tagged.insert_tag(lofty::tag::Tag::new(tt));
+    }
+    let tag = tagged.primary_tag_mut().ok_or_else(|| anyhow!("no writable tag for this format"))?;
+    let cur = |v: Option<std::borrow::Cow<'_, str>>| v.map(|s| s.to_string()).unwrap_or_default();
+    let (cur_title, cur_artist, cur_genre, cur_comment) = (cur(tag.title()), cur(tag.artist()), cur(tag.genre()), cur(tag.comment()));
+    if cur_title.trim().is_empty() && !title.trim().is_empty() {
+        tag.set_title(title.to_string());
+    }
+    if cur_artist.trim().is_empty() && !artist.trim().is_empty() {
+        tag.set_artist(artist.to_string());
+    }
+    tag.set_album("Waddle Transition Samples".to_string());
+    tag.set_genre(transition_genre(&cur_genre, 1.0));
+    let marker = format!("Waddle transition sample (<15s) · {source}");
+    if !cur_comment.contains("Waddle transition sample") {
+        tag.set_comment(if cur_comment.trim().is_empty() { marker } else { format!("{cur_comment} · {marker}") });
+    }
+    tagged.save_to_path(path, lofty::config::WriteOptions::default())?;
+    Ok(())
+}
+
 /// ~/Music/Waddle/Recordings/Waddle mix <date time>.<ext> (folder created).
 fn recording_path(ext: &str) -> Result<PathBuf> {
     let home = crate::library::home_dir().ok_or_else(|| anyhow!("no home folder"))?;
@@ -3076,5 +3160,42 @@ mod transition_tests {
         assert_eq!(sanitize_file_stem("  hello   world "), "hello world");
         assert_eq!(sanitize_file_stem(""), "transition-sample");
         assert_eq!(sanitize_file_stem("///"), "transition-sample");
+    }
+
+    #[test]
+    fn embeds_and_reads_back_transition_tags() {
+        use lofty::prelude::*;
+        let dir = std::env::temp_dir().join(format!("waddle-tagtest-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.wav");
+        // minimal PCM16 mono WAV, 0.5 s of silence
+        let (sr, frames) = (8000u32, 4000u32);
+        let data = vec![0u8; (frames * 2) as usize];
+        let mut wav: Vec<u8> = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(&path, &wav).unwrap();
+
+        embed_transition_tags(&path, "My Riser", "Some Artist", "TestSource").expect("embed tags");
+
+        let tagged = lofty::read_from_path(&path).expect("read back");
+        let tag = tagged.primary_tag().or_else(|| tagged.first_tag()).expect("tag present");
+        assert_eq!(tag.title().as_deref(), Some("My Riser"));
+        assert_eq!(tag.artist().as_deref(), Some("Some Artist"));
+        assert_eq!(tag.album().as_deref(), Some("Waddle Transition Samples"));
+        assert!(tag.genre().map(|g| g.contains("Transition sample")).unwrap_or(false), "genre: {:?}", tag.genre());
+        assert!(tag.comment().map(|c| c.contains("Waddle transition sample")).unwrap_or(false), "comment: {:?}", tag.comment());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
