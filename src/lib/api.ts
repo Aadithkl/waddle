@@ -218,6 +218,8 @@ export type UiState = {
 
 export type RadioStatus = {
   available: boolean;
+  /** Setup can actually succeed here (not yet on Windows: no upstream Booth modules). */
+  installable: boolean;
   phase: "none" | "setup" | "ready" | "starting" | "connecting" | "live" | "stopping";
   step: "sound" | "tor" | "join" | "announce";
   progress: number;
@@ -231,8 +233,11 @@ export type RadioStatus = {
 };
 
 export type Platform = "twitch" | "youtube" | "kick" | "mixcloud" | "icecast" | "custom";
+export type StreamSource = "audius" | "ia" | "jam" | "yt";
 export type StreamStatus = {
   available: boolean;
+  /** Video streaming works (macOS only today; Windows is audio-only/Icecast). */
+  video: boolean;
   phase: "none" | "setup" | "ready" | "connecting" | "live" | "reconnecting" | "stopping";
   progress: number;
   download: number;
