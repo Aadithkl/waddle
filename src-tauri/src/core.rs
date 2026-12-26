@@ -2227,6 +2227,47 @@ impl Core {
         self.engine.send(Cmd::Pause(1));
     }
 
+    /// Start fresh: drop everything queued/planned/briefed so the next request
+    /// isn't haunted by the previous set — main + deck queues, transition plans
+    /// and any armed mix, the brief, autopilot, the AI chat log, the copilot
+    /// follow state and the played history (its set timer too, via the UI).
+    /// Playback itself keeps going: the song on air opens the new set, like
+    /// `history_clear`. Library data (tracks, ratings, play counts) untouched.
+    pub fn clear_queue_fresh(&self) {
+        crate::agent::stop(self);
+        let st = self.engine.status();
+        let md = &st.decks[st.master];
+        let on_air = md.track_id.filter(|_| md.playing);
+        {
+            let mut dj = self.dj.lock();
+            dj.queue.clear();
+            dj.deck_queues[0].clear();
+            dj.deck_queues[1].clear();
+            dj.plans.clear();
+            dj.plan_rev += 1;
+            dj.armed = None;
+            dj.brief = None;
+            dj.autopilot = false;
+            dj.start_requested = false;
+            dj.set_bpm = None;
+            dj.tempo_hold = false;
+            dj.rearm = false;
+            dj.glide = None;
+            dj.last_refill = None;
+            dj.agent_failures = 0;
+            dj.log.clear();
+            dj.copilot = crate::copilot::Copilot::default();
+            dj.history.clear();
+            dj.history_at.clear();
+            if let Some(id) = on_air {
+                dj.played(id);
+                dj.unrecorded.retain(|x| *x != id);
+            }
+        }
+        self.engine.send(Cmd::CancelTransition);
+        self.log("system", "Queue cleared — fresh start (plans, brief and played history reset; current song keeps playing)");
+    }
+
     pub fn skip(&self) -> Result<String> {
         let st = self.engine.status();
         match &st.transition {

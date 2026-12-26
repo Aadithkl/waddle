@@ -190,6 +190,13 @@ fn queue_set(core: CoreState, track_ids: Vec<i64>) -> Result<Vec<i64>, String> {
     core.queue_tracks(track_ids, true).map_err(err)
 }
 
+/// Clear the queue and everything hanging off it (plans, brief, played history)
+/// so the next request starts a fresh set. Playback keeps going.
+#[tauri::command]
+fn queue_fresh(core: CoreState) {
+    core.clear_queue_fresh();
+}
+
 /// Write songs to an .m3u8 playlist file other apps can open. Streamed (Audius) and
 /// separated (stem) songs have no file to point at, so they're left out.
 #[tauri::command]
@@ -1295,6 +1302,7 @@ pub fn run() {
             set_param,
             set_crossfader,
             queue_set,
+            queue_fresh,
             queue_add,
             history_clear,
             reveal_track,

@@ -49,6 +49,16 @@ const ACTIONS: Action[] = [
   ]),
   { id: "skip", label: "Skip this song", icon: "next", when: () => !!st().ui?.autopilot, run: () => api.skip().then((m) => toast(m)) },
   { id: "stopset", label: "Stop the AI set", icon: "stop", when: () => !!st().ui?.autopilot, run: () => api.stopSet() },
+  {
+    id: "freshq",
+    label: "Clear queue & start fresh",
+    icon: "trash",
+    when: () => {
+      const ui = st().ui;
+      return !!(ui?.queue.length || ui?.brief || ui?.autopilot || ui?.history.length);
+    },
+    run: () => api.queueFresh().then(() => toast("Fresh start — queue cleared")),
+  },
   { id: "sampler", label: "Sampler", icon: "grid", run: () => useSamplerOpen.setState((s) => ({ open: !s.open })) },
   { id: "waves", label: "Big waveforms", icon: "waves", run: () => useLayout.setState((s) => ({ waves: !s.waves })) },
   { id: "ai", label: "Minimize / show the AI DJ", icon: "sparkles", keys: "A", run: toggleAI },

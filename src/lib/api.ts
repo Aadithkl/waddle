@@ -428,6 +428,7 @@ export const api = {
   setParam: (deck: number, param: Param, value: number) => invoke<void>("set_param", { deck, param, value }),
   setCrossfader: (value: number) => invoke<void>("set_crossfader", { value }),
   queueSet: (trackIds: number[]) => invoke<number[]>("queue_set", { trackIds }),
+  queueFresh: () => invoke<void>("queue_fresh"),
   revealTrack: (id: number) => invoke<void>("reveal_track", { id }),
   importM3u: (path: string) => invoke<[number, number, number]>("import_m3u", { path }),
   exportM3u: (ids: number[], path: string) => invoke<[number, number]>("export_m3u", { ids, path }),

@@ -993,7 +993,7 @@ export function Browser() {
           </ActBtn>
         )}
         {view === "queue" && rows.length > 0 && (
-          <ConfirmChip icon="trash" label="Clear" ask="Clear queue?" title="Empty the AI queue" run={() => api.queueSet([]).then(() => toast("Queue cleared"))} />
+          <ConfirmChip icon="trash" label="Start fresh" ask="Clear queue & start fresh?" title="Clear the AI queue, deck queues, plans and brief, and reset the played history — the song on air keeps playing" run={() => api.queueFresh().then(() => toast("Fresh start — queue cleared"))} />
         )}
       </div>
       {(view === "queue" || view === "history") && <SetFlow />}

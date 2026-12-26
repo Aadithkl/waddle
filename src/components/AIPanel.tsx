@@ -298,6 +298,9 @@ export function AIPanel() {
               <Icon name="next" size={13} /> <span>Mix now</span>
             </button>
           )}
+          <button className="hbtn" title="Clear queue and start fresh (plans, brief and played history reset; current song keeps playing)" aria-label="Clear queue and start fresh" onClick={() => api.queueFresh().then(() => toast("Fresh start — queue cleared")).catch((e) => toast(String(e)))}>
+            <Icon name="trash" size={13} /> <span>Fresh</span>
+          </button>
           {playing ? (
             <button className="hbtn stop" data-ai="stop" title="Stop the set" onClick={() => api.stopSet()}>
               <Icon name="stop" size={11} /> <span>Stop</span>

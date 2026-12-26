@@ -158,6 +158,7 @@ pub(crate) fn tool_defs() -> Value {
         {"name": "set_brief", "description": "Record the listener's request / vibe for this set (used when the set is extended later).", "inputSchema": {"type": "object", "properties": {"brief": {"type": "string"}}, "required": ["brief"]}},
         {"name": "build_set", "description": "THE way to set up a set: queue tracks in play order AND plan every transition in ONE call (the app picks each mix's style from tempo/genre/energy — blend for house/pop, bass_swap for DnB, echo_out/brake across tempo gaps — and places the mixes on the songs' phrases: drops meet, ~1.5-2.5 min per track, keys matched, vocals handed over). The first track mixes out of the playing track (mode=replace) or the last queued one (append). Only add `overrides` for a transition that needs something special (a brake, a double drop, fx, a longer blend): objects with to_track_id plus any plan_transition fields. start=true starts the set when nothing is playing. Returns one line per transition.", "inputSchema": {"type": "object", "properties": {"track_ids": {"type": "array", "items": {"type": "integer"}}, "mode": {"type": "string", "enum": ["replace", "append"]}, "overrides": {"type": "array", "items": {"type": "object"}}, "start": {"type": "boolean"}, "brief": {"type": "string", "description": "the set's brief, if it changed"}}, "required": ["track_ids"]}},
         {"name": "queue_tracks", "description": "Queue tracks to play after the current one, in order. mode=append (default) or replace.", "inputSchema": {"type": "object", "properties": {"track_ids": {"type": "array", "items": {"type": "integer"}}, "mode": {"type": "string", "enum": ["append", "replace"]}}, "required": ["track_ids"]}},
+        {"name": "clear_queue", "description": "Start fresh when the listener asks to clear the queue / start over: empties the AI queue and both deck queues, drops all transition plans, the brief and the played history (the song on air keeps playing and opens the new set). After this, set a new brief and build_set from scratch.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "plan_transition", "description": "Plan how to mix from one track into the next. Returns the resolved plan the engine will use (with any adjustments).", "inputSchema": {"type": "object", "properties": plan_props, "required": ["from_track_id", "to_track_id", "style"]}},
         {"name": "play_next", "description": "Make a track the very next one (front of the queue) and arm a transition into it immediately. when=\"next\" (default) mixes at the playing track's outro; when=\"soon\" mixes at the next 8-bar phrase. Picks echo_out automatically if the tempo gap is too big to beat-match; follow up with plan_transition to customize.", "inputSchema": {"type": "object", "properties": {"track_id": {"type": "integer"}, "when": {"type": "string", "enum": ["next", "soon"]}}, "required": ["track_id"]}},
         {"name": "start_set", "description": "Start playing the first queued track and enable autopilot.", "inputSchema": {"type": "object", "properties": {}}},
@@ -594,6 +595,11 @@ pub(crate) fn call_tool(core: &Arc<Core>, name: &str, a: &Value) -> Result<Value
             let q = core.queue_tracks(ids.clone(), replace).map_err(e)?;
             core.log("dj", format!("Queued {} track{}{}", ids.len(), if ids.len() == 1 { "" } else { "s" }, if replace { " (replaced queue)" } else { "" }));
             Ok(json!({"queue": q}))
+        }
+        "clear_queue" => {
+            core.clear_queue_fresh();
+            core.log("dj", "Queue cleared — fresh start");
+            Ok(json!({"ok": true, "queue": []}))
         }
         "plan_transition" => {
             let plan: TransitionPlan = serde_json::from_value({
