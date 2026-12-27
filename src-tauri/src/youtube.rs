@@ -308,7 +308,14 @@ pub fn track(id: &str) -> Result<YtTrack> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("that YouTube video can't be streamed (removed, private, or outside the playable length)"))?;
-    // Best decodable AAC stream (m4a / mp4a): its bitrate is the quality we can deliver.
+    t.quality = crate::quality::Quality::lossy("AAC", best_aac_abr(&v));
+    Ok(t)
+}
+
+/// Bitrate of the best decodable AAC stream (m4a / mp4a) in yt-dlp's format list;
+/// Opus/WebM formats are ignored because Symphonia cannot decode them. Falls back
+/// to the video-level `abr`/`tbr` when no format list is present.
+fn best_aac_abr(v: &Value) -> Option<f64> {
     let mut best: Option<f64> = None;
     if let Some(fmts) = v["formats"].as_array() {
         for f in fmts {
@@ -321,11 +328,7 @@ pub fn track(id: &str) -> Result<YtTrack> {
             }
         }
     }
-    if best.is_none() {
-        best = v["abr"].as_f64().or_else(|| v["tbr"].as_f64());
-    }
-    t.quality = crate::quality::Quality::lossy("AAC", best);
-    Ok(t)
+    best.or_else(|| v["abr"].as_f64().or_else(|| v["tbr"].as_f64()))
 }
 
 type Cache = Mutex<(HashMap<String, Arc<Vec<u8>>>, VecDeque<String>, u64)>;
@@ -478,6 +481,19 @@ pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn best_aac_bitrate_ignores_opus_formats() {
+        let v = json!({"formats": [
+            {"ext": "webm", "acodec": "opus", "abr": 160.0},
+            {"ext": "m4a", "acodec": "mp4a.40.2", "abr": 129.5},
+            {"ext": "m4a", "acodec": "mp4a.40.5", "tbr": 48.0},
+            {"ext": "mp4", "acodec": "mp4a.40.2", "abr": 132.0}
+        ]});
+        assert_eq!(best_aac_abr(&v), Some(132.0));
+        assert_eq!(best_aac_abr(&json!({"abr": 128.0})), Some(128.0));
+        assert_eq!(best_aac_abr(&json!({"formats": [{"ext": "webm", "acodec": "opus", "abr": 160.0}]})), None);
+    }
 
     #[test]
     fn mp3_fallback_only_runs_for_format_or_size_rejections() {

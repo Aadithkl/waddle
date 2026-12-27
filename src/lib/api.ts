@@ -341,6 +341,14 @@ export type DeckStems = {
   error: string | null;
 };
 
+export type StreamQuality = {
+  grade: "lossless" | "high" | "good" | "ok" | "low" | "unknown";
+  lossless: boolean;
+  bitrate_kbps: number | null;
+  label: string;
+  low_quality: boolean;
+};
+
 export type AudiusTrack = {
   id: string;
   title: string;
@@ -356,6 +364,7 @@ export type AudiusTrack = {
   url: string;
   plays: number;
   track_id: number | null;
+  quality?: StreamQuality;
 };
 
 

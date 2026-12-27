@@ -1109,6 +1109,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn low_quality_streams_are_skipped_with_ai_guidance() {
+        let low = crate::quality::Quality::lossy("MP3", Some(96.0));
+        let v = quality_skip(&low).expect("96 kbps lossy stream must be skipped");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["skipped"], true);
+        assert_eq!(v["low_quality"], true);
+        assert_eq!(v["quality"]["bitrate_kbps"], 96);
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("Pick another search result"), "{msg}");
+        assert!(quality_skip(&crate::quality::Quality::lossy("MP3", Some(192.0))).is_none());
+        assert!(quality_skip(&crate::quality::Quality::lossless("FLAC")).is_none());
+        assert!(quality_skip(&crate::quality::Quality::lossy("AAC", Some(130.0))).is_none());
+    }
+
+    #[test]
     fn origin_guard_allows_only_exact_local_hosts() {
         for ok in [
             "http://localhost",
