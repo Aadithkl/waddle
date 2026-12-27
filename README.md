@@ -31,6 +31,28 @@ Known Windows limits: Logos radio setup is refused because the Booth modules are
 
 The app hosts the MCP server on `http://127.0.0.1:7337/mcp` and starts OpenCode, yt-dlp and ffmpeg on demand.
 
+## Audio output
+
+Waddle's playback path is the same on macOS and Windows; the Windows build adds a direct-output profile:
+
+- **Band-limited resampling** (`src-tauri/src/resample.rs`): 64-tap (32 per side) windowed-sinc interpolation for every rate change — 44.1 kHz tracks on a 48 kHz endpoint, tempo/pitch changes and synced sample loops — with an exact bit-for-bit pass-through when no conversion is needed. Key-lock still uses `signalsmith-stretch`.
+- **Look-ahead true-peak limiter** (`src-tauri/src/limiter.rs`): the master bus rides peaks (including inter-sample peaks) down to −1 dBFS over a 2 ms window with a ~120 ms release instead of waveshaping them with a soft clipper. Signals under the ceiling pass through untouched.
+- **YouTube streams keep their original audio** (`src-tauri/src/youtube.rs`, `decode.rs`): yt-dlp downloads the source m4a/AAC stream and Symphonia decodes it directly — no 128 kbps MP3 re-encode. Videos without an AAC stream fall back to a high-quality (V0) MP3 transcode.
+
+**Output mode** (`audio.output_mode` in `settings.json`; default `auto` — the "DJ profile", also exposed as the **Capture Mode** toggle in Preferences → Audio):
+
+| Value | Behaviour |
+|---|---|
+| `auto` (default) | On Windows, try **WASAPI exclusive** first (bypasses the Windows mixer, APOs and enhancements, negotiates 32-bit float / 32-bit / 24-bit (32-bit container or 3-byte packed) / 16-bit PCM at 48 kHz, else 44.1 kHz or a higher rate the endpoint accepts, with TPDF dither on integer formats). Works for laptop speakers, 3.5 mm jacks and USB DACs; endpoints that reject exclusive mode — Bluetooth A2DP, some DSP stacks — fall back to the shared mixer automatically. |
+| `shared` | Always use the Windows shared mixer through `cpal` (32-bit float, endpoint default rate). In shared mode Waddle also prefers a Bluetooth device's stereo `Headphones (…)` A2DP endpoint over its mono `Headset (…)` hands-free endpoint. |
+| `exclusive` | Require exclusive WASAPI; report an error if the endpoint doesn't allow it. |
+
+The chosen path is logged (`Audio output: <device> · exclusive|shared · <rate> Hz · <channels> ch · <format>`). Exclusive mode is stereo-only and uses the device's default period (about 10 ms), so a separate cue output (`cue_out`) or custom `master_out` routing keeps Waddle on the shared path; `buffer_size` applies to shared mode only. In exclusive mode the Windows volume keys/mixer do not affect playback — use Waddle's deck/master volume and the device's own controls; `shared` restores Windows volume control. Toggling the limiter off/on re-primes its 2 ms look-ahead window (a brief 2 ms gap). macOS keeps the existing CoreAudio path.
+
+**Output capture / Bluetooth transmitters:** WASAPI exclusive output bypasses the Windows mixer, so loopback-capture tools cannot record it (BlueCaster's system-audio or application modes, OBS desktop audio, etc.). Turn on **Preferences → Audio → Capture Mode** (or set `audio.output_mode` to `"shared"`) while using such a tool — the stream hot-reopens without restarting or dropping the decks/queue. A small `EXCL`/`SHARED` badge in Preferences shows which path is active. A virtual cable endpoint (`VB-Audio`, `CABLE Input`, `Voicemeeter`, `Virtual Cable`) always stays on the shared mixer in `auto` mode; Capture Mode is the manual override for speakers/headphones when BlueCaster captures the output.
+
+**Bluetooth codecs:** Windows negotiates SBC/AAC with a Bluetooth headset (classic aptX on some adapter/driver combinations); aptX HD, aptX Adaptive and LDAC are not part of the Windows inbox Bluetooth stack, so no application can select them. To use them with capable headphones, install a third-party A2DP driver (e.g. Alternative A2DP Driver) or use a USB Bluetooth transmitter dongle (e.g. FiiO BT11, Creative BT-W5/W6) — Waddle then simply plays to the resulting audio endpoint.
+
 ## AI providers
 
 Pick the AI under **Preferences → AI → AI provider**:
@@ -44,7 +66,7 @@ The two API providers run Waddle's own tool-calling loop: Waddle sends the DJ sy
 
 ## Free music sources
 
-The **Free sources** browser searches Audius, the Internet Archive, Jamendo (needs a free `JAMENDO_CLIENT_ID` env var) and YouTube (audio extracted with yt-dlp) — one search, all sources, results stream in as each answers. Tracks from all four stream into memory for the session (library rows keep the metadata and analysis), and the AI can search and queue them with the `search_*` / `add_from_*` MCP tools.
+The **Free sources** browser searches Audius, the Internet Archive, Jamendo (needs a free `JAMENDO_CLIENT_ID` env var) and YouTube (original AAC stream via yt-dlp, decoded without re-encoding, MP3 fallback) — one search, all sources, results stream in as each answers. Tracks from all four stream into memory for the session (library rows keep the metadata and analysis), and the AI can search and queue them with the `search_*` / `add_from_*` MCP tools.
 
 ## Run from source
 

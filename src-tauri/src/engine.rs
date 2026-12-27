@@ -335,6 +335,8 @@ pub struct EngineStatus {
     pub sample_rate: u32,
     pub master_level: f32,
     pub output: String,
+    /// Actual path opened: "shared" or "exclusive".
+    pub output_mode: String,
     pub channels: usize,
     pub buffer_size: Option<u32>,
     pub master_out: [usize; 2],
@@ -483,18 +485,19 @@ impl Tail {
         }
     }
 
-    fn sample(&self) -> (f32, f32) {
+    fn sample(&self, step: f64) -> (f32, f32) {
         if let Some((sv, sm)) = &self.stems {
             let t = self.pos / self.buf.sr as f64;
             if self.stem_gain != [1.0; 2] && (self.stem_valid.is_empty() || self.stem_valid.iter().any(|r| t >= r[0] && t < r[1])) {
                 let sp = self.pos * (sv.sr as f64 / self.buf.sr as f64);
-                let (vl, vr) = Deck::sample(sv, sp);
-                let (ml, mr) = Deck::sample(sm, sp);
+                let step_stem = step * (sv.sr as f64 / self.buf.sr as f64);
+                let (vl, vr) = Deck::sample(sv, sp, step_stem);
+                let (ml, mr) = Deck::sample(sm, sp, step_stem);
                 let [gv, gm] = self.stem_gain;
                 return (vl * gv + ml * gm, vr * gv + mr * gm);
             }
         }
-        Deck::sample(&self.buf, self.pos)
+        Deck::sample(&self.buf, self.pos, step)
     }
 }
 
@@ -720,16 +723,18 @@ impl Deck {
 
     /// The deck's sound at `p`: the song, or its vocals / music mix, with loop fades.
     #[inline]
-    fn voice_at(&self, b: &TrackBuf, p: f64, use_stems: bool, gv: f32, gm: f32) -> (f32, f32) {
+    fn voice_at(&self, b: &TrackBuf, p: f64, use_stems: bool, gv: f32, gm: f32, step: f64) -> (f32, f32) {
         let (mut l, mut r) = match (&self.stems, use_stems) {
             (Some((sv, sm)), true) => {
                 // stems may be at another sample rate than the original (Demucs: 44.1 kHz)
-                let sp = p * (sv.sr as f64 / b.sr as f64);
-                let (vl, vr) = Self::sample(sv, sp);
-                let (ml, mr) = Self::sample(sm, sp);
+                let ratio = sv.sr as f64 / b.sr as f64;
+                let sp = p * ratio;
+                let step_stem = step * ratio;
+                let (vl, vr) = Self::sample(sv, sp, step_stem);
+                let (ml, mr) = Self::sample(sm, sp, step_stem);
                 (vl * gv + ml * gm, vr * gv + mr * gm)
             }
-            _ => Self::sample(b, p),
+            _ => Self::sample(b, p, step),
         };
 
         if self.loop_fade != [0.0; 2] {
@@ -755,28 +760,9 @@ impl Deck {
     }
 
     #[inline]
-    fn sample(buf: &TrackBuf, pos: f64) -> (f32, f32) {
-        // 4-point Hermite interpolation
-        let i = pos.floor() as isize;
-        let t = (pos - i as f64) as f32;
-        let n = buf.frames() as isize;
-        let get = |k: isize| -> (f32, f32) {
-            if k < 0 || k >= n {
-                (0.0, 0.0)
-            } else {
-                let k = k as usize * 2;
-                (buf.samples[k], buf.samples[k + 1])
-            }
-        };
-        let (xm1, x0, x1, x2) = (get(i - 1), get(i), get(i + 1), get(i + 2));
-        let h = |a: f32, b: f32, c: f32, d: f32| {
-            let c0 = b;
-            let c1 = 0.5 * (c - a);
-            let c2 = a - 2.5 * b + 2.0 * c - 0.5 * d;
-            let c3 = 0.5 * (d - a) + 1.5 * (b - c);
-            ((c3 * t + c2) * t + c1) * t + c0
-        };
-        (h(xm1.0, x0.0, x1.0, x2.0), h(xm1.1, x0.1, x1.1, x2.1))
+    fn sample(buf: &TrackBuf, pos: f64, step: f64) -> (f32, f32) {
+        // Band-limited windowed-sinc interpolation (see `resample.rs`).
+        crate::resample::sample(&buf.samples, buf.frames(), pos, step)
     }
 
     /// Renders post-fader output into out_*, and the pre-fader (cue) signal into pre_*.
@@ -853,7 +839,7 @@ impl Deck {
                         for k in 0..pre {
                             let p = kl.cursor - (pre - k) as f64 * step0;
                             let (l, r) = match self.wrap(p, true) {
-                                Some(p) => self.voice_at(&b, p, use_stems, sg1[0], sg1[1]),
+                                Some(p) => self.voice_at(&b, p, use_stems, sg1[0], sg1[1], step0),
                                 None => (0.0, 0.0),
                             };
                             kl.input[2 * k] = l;
@@ -870,7 +856,7 @@ impl Deck {
                         let (l, r) = match self.wrap(kl.cursor, true) {
                             Some(p) => {
                                 kl.cursor = p + step0;
-                                self.voice_at(&b, p, use_stems, sg1[0], sg1[1])
+                                self.voice_at(&b, p, use_stems, sg1[0], sg1[1], step0)
                             }
                             None => (0.0, 0.0),
                         };
@@ -900,7 +886,7 @@ impl Deck {
                         let f = (i + 1) as f32 / n as f32;
                         match self.wrap(self.pos, fwd) {
                             Some(p) => {
-                                let (l, r) = self.voice_at(&b, p, use_stems, sg0[0] + (sg1[0] - sg0[0]) * f, sg0[1] + (sg1[1] - sg0[1]) * f);
+                                let (l, r) = self.voice_at(&b, p, use_stems, sg0[0] + (sg1[0] - sg0[0]) * f, sg0[1] + (sg1[1] - sg0[1]) * f, step.abs());
                                 vbuf[2 * i] = l;
                                 vbuf[2 * i + 1] = r;
                                 self.pos = p + st;
@@ -935,11 +921,12 @@ impl Deck {
                 }
                 if let Some(t) = &mut self.tail {
                     if t.pos < t.buf.frames() as f64 {
-                        let (tl, tr) = t.sample();
+                        let tstep = t.buf.sr as f64 / sr * t.rate * speed;
+                        let (tl, tr) = t.sample(tstep);
                         let g = f.cos();
                         l += tl * g;
                         r += tr * g;
-                        t.pos += t.buf.sr as f64 / sr * t.rate * speed;
+                        t.pos += tstep;
                     }
                 }
             }
@@ -1022,6 +1009,12 @@ struct Engine {
     overrides: [[bool; 7]; 2],
     cue_mix: f32,
     limiter: bool,
+    /// Look-ahead true-peak limiter for the master bus (used when `limiter` is on).
+    limiter_dsp: crate::limiter::MasterLimiter,
+    /// Cue delay line matching the limiter's look-ahead so the cue-mix blend
+    /// stays phase-aligned with the delayed master. Reset with the limiter.
+    cue_delay: Vec<[f32; 2]>,
+    cue_delay_idx: usize,
     master_out: [usize; 2],
     cue_out: Option<[usize; 2]>,
     rec: Option<Box<crate::recorder::RecTap>>,
@@ -1033,6 +1026,8 @@ struct Engine {
 
 impl Engine {
     fn new(sr: f64, rx: Receiver<Cmd>, garbage: Sender<Arc<TrackBuf>>, status: Arc<Mutex<EngineStatus>>) -> Self {
+        let limiter_dsp = crate::limiter::MasterLimiter::new(sr);
+        let cue_delay = vec![[0.0; 2]; limiter_dsp.latency_frames()];
         Engine {
             decks: [Deck::new(sr), Deck::new(sr)],
             xfader: 0.0,
@@ -1049,6 +1044,9 @@ impl Engine {
             overrides: [[false; 7]; 2],
             cue_mix: 0.5,
             limiter: true,
+            limiter_dsp,
+            cue_delay,
+            cue_delay_idx: 0,
             master_out: [0, 1],
             cue_out: None,
             rec: None,
@@ -1062,6 +1060,9 @@ impl Engine {
     fn set_sample_rate(&mut self, sr: f64) {
         if (sr - self.sr).abs() > 0.5 {
             self.sr = sr;
+            self.limiter_dsp = crate::limiter::MasterLimiter::new(sr);
+            self.cue_delay = vec![[0.0; 2]; self.limiter_dsp.latency_frames()];
+            self.cue_delay_idx = 0;
             for d in &mut self.decks {
                 d.set_sample_rate(sr);
             }
@@ -1448,7 +1449,14 @@ impl Engine {
             Cmd::Sync { deck } => self.sync_deck(deck),
             Cmd::SetCue { deck, on } => self.decks[deck].cue = on,
             Cmd::SetCueMix(v) => self.cue_mix = v.clamp(0.0, 1.0),
-            Cmd::SetLimiter(on) => self.limiter = on,
+            Cmd::SetLimiter(on) => {
+                if on && !self.limiter {
+                    self.limiter_dsp.reset();
+                    self.cue_delay.iter_mut().for_each(|f| *f = [0.0; 2]);
+                    self.cue_delay_idx = 0;
+                }
+                self.limiter = on;
+            }
             Cmd::SetCrossfader(v) => self.xfader = v.clamp(-1.0, 1.0),
             Cmd::SetMaster(m) => self.master = m.min(1),
             Cmd::Arm(t) => self.trans = Some((t, TState::Armed)),
@@ -1932,8 +1940,9 @@ impl Engine {
                 let mut l = (a[0][i] * xa + b[0][i] * xb) * 0.85 + self.sbuf[2 * i] * sv;
                 let mut r = (a[1][i] * xa + b[1][i] * xb) * 0.85 + self.sbuf[2 * i + 1] * sv;
                 if self.limiter {
-                    l = soft_clip(l);
-                    r = soft_clip(r);
+                    let (yl, yr) = self.limiter_dsp.process(l, r);
+                    l = yl;
+                    r = yr;
                 }
                 self.master_level = self.master_level.max(l.abs()).max(r.abs());
                 if let Some(t) = self.rec.as_mut() {
@@ -1949,17 +1958,28 @@ impl Engine {
                 if mr < channels {
                     data[o + mr] = r;
                 }
+                // Cue signal (cued decks, pre-fader), delayed to match the limiter's
+                // look-ahead so blending it with the master has no phase offset.
+                let mut cl = 0.0;
+                let mut cr = 0.0;
+                if ca {
+                    cl += a[2][i];
+                    cr += a[3][i];
+                }
+                if cb {
+                    cl += b[2][i];
+                    cr += b[3][i];
+                }
+                if self.limiter {
+                    let len = self.cue_delay.len();
+                    let idx = self.cue_delay_idx;
+                    let old = self.cue_delay[idx];
+                    self.cue_delay[idx] = [cl, cr];
+                    self.cue_delay_idx = if idx + 1 == len { 0 } else { idx + 1 };
+                    cl = old[0];
+                    cr = old[1];
+                }
                 if let Some([hl, hr]) = cue {
-                    let mut cl = 0.0;
-                    let mut cr = 0.0;
-                    if ca {
-                        cl += a[2][i];
-                        cr += a[3][i];
-                    }
-                    if cb {
-                        cl += b[2][i];
-                        cr += b[3][i];
-                    }
                     let m = self.cue_mix;
                     data[o + hl] = soft_clip((cl * 0.85) * (1.0 - m) + l * m);
                     data[o + hr] = soft_clip((cr * 0.85) * (1.0 - m) + r * m);
@@ -2079,12 +2099,17 @@ pub struct AudioConfig {
     /// Output device name; None = system default.
     pub device: Option<String>,
     pub sample_rate: Option<u32>,
-    /// Frames per buffer; None = device default.
+    /// Frames per buffer for the shared output; None = device default.
+    /// Exclusive mode always uses the device's default period (buffer == period).
     pub buffer_size: Option<u32>,
     /// 0-based output channels for the master (L, R).
     pub master_out: Option<[usize; 2]>,
     /// 0-based output channels for headphones (L, R); None = no cue output.
     pub cue_out: Option<[usize; 2]>,
+    /// "auto" (default DJ profile: WASAPI exclusive when the endpoint accepts it,
+    /// otherwise the shared mixer), "shared" or "exclusive". Unknown values fall
+    /// back to "auto".
+    pub output_mode: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -2134,6 +2159,20 @@ pub struct AudioInfo {
     pub channels: usize,
     pub buffer_size: Option<u32>,
     pub latency_ms: Option<f64>,
+    /// "shared" (Windows mixer) or "exclusive" (direct WASAPI).
+    pub mode: String,
+    /// Endpoint sample format: "f32", "i32", "i24", "i24p" or "i16" (shared is always "f32").
+    pub format: String,
+}
+
+/// The live output stream: the normal cpal shared stream or the Windows
+/// exclusive render thread. Dropping either stops playback and closes the device.
+enum ActiveOutput {
+    /// Held only to keep the stream alive; dropping it stops playback.
+    #[allow(dead_code)]
+    Shared(cpal::Stream),
+    #[allow(dead_code)]
+    Exclusive(crate::audio_out::ExclusiveOutput),
 }
 
 type Reconfig = (AudioConfig, Sender<Result<AudioInfo, String>>);
@@ -2164,17 +2203,115 @@ impl EngineHandle {
     }
 }
 
+/// Open the configured output: in the default "auto" DJ profile, Windows tries
+/// WASAPI exclusive first (bypasses the Windows mixer/APOs and picks a native
+/// PCM format), then falls back to the shared mixer whenever the endpoint does
+/// not accept exclusive mode (Bluetooth A2DP is always shared-mode only).
 fn open_stream(
     engine: &Arc<Mutex<Engine>>,
     status: &Arc<Mutex<EngineStatus>>,
     cfg: &AudioConfig,
     dead: &Sender<()>,
-) -> Result<(cpal::Stream, AudioInfo)> {
+) -> Result<(ActiveOutput, AudioInfo)> {
+    let mode = crate::audio_out::OutputMode::parse(cfg.output_mode.as_deref());
+    // Exclusive mode is stereo-only: it cannot carry a separate cue output or
+    // custom output routing. Keep those users on the shared path (auto) or
+    // tell them why explicit exclusive can't be used (see `plan_output`).
+    let stereo_only = cfg.cue_out.is_none() && cfg.master_out.map_or(true, |m| m == [0, 1]);
+    // Auto mode also avoids exclusive on virtual cables: loopback transmitters
+    // (BlueCaster, OBS, etc.) can only capture the shared mixer.
     let host = cpal::default_host();
-    let device = match &cfg.device {
+    let available: Vec<String> = host.output_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let target = crate::audio_out::prefer_a2dp(cfg.device.as_deref(), default_name.as_deref(), &available);
+    let virtual_endpoint = target.as_deref().is_some_and(crate::audio_out::is_virtual_cable);
+    match crate::audio_out::plan_output(mode, stereo_only, cfg!(windows), virtual_endpoint) {
+        crate::audio_out::OutputPlan::TryExclusive => {
+            #[cfg(windows)]
+            match open_exclusive_stream(engine, status, cfg, dead) {
+                Ok(out) => return Ok(out),
+                Err(e) if mode == crate::audio_out::OutputMode::Exclusive => return Err(anyhow!(e)),
+                // auto: Bluetooth A2DP and some DSP stacks are shared-mode only
+                Err(e) => eprintln!("exclusive output unavailable ({e}); using shared mixer"),
+            }
+        }
+        crate::audio_out::OutputPlan::Shared => {}
+        crate::audio_out::OutputPlan::UnsupportedCue => {
+            return Err(anyhow!("exclusive output is stereo-only and can't carry a separate cue output — use output_mode \"auto\" or \"shared\""));
+        }
+        crate::audio_out::OutputPlan::Unavailable => return Err(anyhow!("exclusive output is only implemented on Windows")),
+    }
+    open_shared_stream(engine, status, cfg, dead)
+}
+
+/// Windows WASAPI exclusive output. Stereo only; the engine renders straight
+/// into the endpoint's PCM format (float or dithered integer).
+#[cfg(windows)]
+fn open_exclusive_stream(
+    engine: &Arc<Mutex<Engine>>,
+    status: &Arc<Mutex<EngineStatus>>,
+    cfg: &AudioConfig,
+    dead: &Sender<()>,
+) -> Result<(ActiveOutput, AudioInfo), String> {
+    let eng = engine.clone();
+    let dead2 = dead.clone();
+    let (mut out, xi) = crate::audio_out::open_exclusive(
+        cfg.device.as_deref(),
+        cfg.sample_rate,
+        cfg.buffer_size,
+        Box::new(move |buf: &mut [f32]| eng.lock().process(buf, 2)),
+        Box::new(move |e: String| {
+            eprintln!("audio stream error: {e}");
+            // device unplugged / invalidated: let the audio thread reopen
+            let _ = dead2.try_send(());
+        }),
+    )?;
+    {
+        let mut e = engine.lock();
+        e.set_sample_rate(xi.sample_rate as f64);
+        e.master_out = [0, 1];
+        e.cue_out = None;
+    }
+    let info = AudioInfo {
+        device: xi.device.clone(),
+        sample_rate: xi.sample_rate,
+        channels: 2,
+        buffer_size: Some(xi.buffer_frames),
+        latency_ms: Some(xi.latency_ms),
+        mode: "exclusive".into(),
+        format: xi.format.name().into(),
+    };
+    {
+        let mut st = status.lock();
+        st.sample_rate = xi.sample_rate;
+        st.output = xi.device.clone();
+        st.output_mode = "exclusive".into();
+        st.channels = 2;
+        st.buffer_size = Some(xi.buffer_frames);
+        st.master_out = [0, 1];
+        st.cue_out = None;
+        st.audio_error = None;
+    }
+    out.start()?;
+    Ok((ActiveOutput::Exclusive(out), info))
+}
+
+fn open_shared_stream(
+    engine: &Arc<Mutex<Engine>>,
+    status: &Arc<Mutex<EngineStatus>>,
+    cfg: &AudioConfig,
+    dead: &Sender<()>,
+) -> Result<(ActiveOutput, AudioInfo)> {
+    let host = cpal::default_host();
+    let available: Vec<String> = host.output_devices().map(|ds| ds.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    // Bluetooth devices can expose both a stereo A2DP endpoint and a mono HFP
+    // "Headset" endpoint; music should always go to the A2DP one.
+    let chosen = crate::audio_out::prefer_a2dp(cfg.device.as_deref(), default_name.as_deref(), &available);
+    let device = match chosen.as_deref() {
         Some(name) => host
             .output_devices()?
-            .find(|d| d.name().map(|n| &n == name).unwrap_or(false))
+            .find(|d| d.name().map(|n| n == name).unwrap_or(false))
             .ok_or_else(|| anyhow!("output device '{name}' not found"))?,
         None => host.default_output_device().ok_or_else(|| anyhow!("no output device"))?,
     };
@@ -2226,16 +2363,19 @@ fn open_stream(
         channels: ch,
         buffer_size: cfg.buffer_size,
         latency_ms: cfg.buffer_size.map(|b| b as f64 / sr as f64 * 1000.0),
+        mode: "shared".into(),
+        format: "f32".into(),
     };
     let mut st = status.lock();
     st.sample_rate = sr;
     st.output = name;
+    st.output_mode = "shared".into();
     st.channels = ch;
     st.buffer_size = cfg.buffer_size;
     st.master_out = master_out;
     st.cue_out = cue_out;
     st.audio_error = None;
-    Ok((stream, info))
+    Ok((ActiveOutput::Shared(stream), info))
 }
 
 /// Starts the engine. The output stream lives on a dedicated thread (cpal streams are
@@ -2258,7 +2398,8 @@ pub fn start(initial: AudioConfig) -> Result<EngineHandle> {
             Err(e) => {
                 // configured device missing (e.g. controller unplugged): fall back to default
                 st.lock().audio_error = Some(e.to_string());
-                open_stream(&engine, &st, &AudioConfig::default(), &dead_tx).map(|(s, _)| s).ok()
+                cfg_now = AudioConfig::default();
+                open_stream(&engine, &st, &cfg_now, &dead_tx).map(|(s, _)| s).ok()
             }
         };
         loop {
@@ -2274,7 +2415,8 @@ pub fn start(initial: AudioConfig) -> Result<EngineHandle> {
                         }
                         Err(e) => {
                             st.lock().audio_error = Some(e.to_string());
-                            current = open_stream(&engine, &st, &AudioConfig::default(), &dead_tx).map(|(s, _)| s).ok();
+                            cfg_now = AudioConfig::default();
+                            current = open_stream(&engine, &st, &cfg_now, &dead_tx).map(|(s, _)| s).ok();
                             let _ = reply.send(Err(e.to_string()));
                         }
                     }
@@ -2288,7 +2430,8 @@ pub fn start(initial: AudioConfig) -> Result<EngineHandle> {
                         Ok((s, _)) => Some(s),
                         Err(e) => {
                             st.lock().audio_error = Some(format!("output lost ({e}); using system default"));
-                            open_stream(&engine, &st, &AudioConfig::default(), &dead_tx).map(|(s, _)| s).ok()
+                            cfg_now = AudioConfig::default();
+                            open_stream(&engine, &st, &cfg_now, &dead_tx).map(|(s, _)| s).ok()
                         }
                     };
                 }
@@ -2941,8 +3084,9 @@ mod tests {
         tx.send(Cmd::SamplerPlay { slot: 3 }).unwrap();
         let out = run_secs(&mut e, 1.0);
         let first = out.iter().position(|x| x.abs() > 0.3).expect("the pad played");
-        // where the next whole beat was, from the press
-        let want = ((beat_before.ceil() - beat_before) * 0.5 * 48000.0) as usize;
+        // where the next whole beat was, from the press; the master look-ahead
+        // limiter delays the whole mix by its latency window
+        let want = ((beat_before.ceil() - beat_before) * 0.5 * 48000.0) as usize + e.limiter_dsp.latency_frames();
         assert!((first as i64 - want as i64).abs() <= 2, "on the beat: {first} vs {want}");
     }
 
@@ -3175,5 +3319,71 @@ mod tests {
         assert!(e.decks[1].tail.is_none());
         assert!(max_bed_pos <= bar(&bed, 16.0) + 0.01, "bed looped at its last bar ({max_bed_pos})");
         assert!(e.decks[0].playing);
+    }
+
+    #[test]
+    fn cue_mix_stays_phase_aligned_with_the_limiter() {
+        let (mut e, tx) = perf_engine();
+        e.cue_out = Some([2, 3]);
+        e.cue_mix = 0.5;
+        tx.send(Cmd::Load { deck: 0, buf: tone_buf(1, 440.0, 30.0, false), pos_sec: 0.0 }).unwrap();
+        tx.send(Cmd::SetCue { deck: 0, on: true }).unwrap();
+        tx.send(Cmd::Play(0)).unwrap();
+        let mut data = vec![0f32; 480 * 4];
+        let mut max_diff = 0f32;
+        for chunk in 0..10 {
+            e.process(&mut data, 4);
+            // chunk 0 covers the limiter's 2 ms look-ahead warm-up
+            if chunk >= 1 {
+                for f in data.chunks_exact(4) {
+                    max_diff = max_diff.max((f[0] - f[2]).abs()).max((f[1] - f[3]).abs());
+                }
+            }
+        }
+        assert!(data.chunks_exact(4).any(|f| f[0].abs() > 0.05), "master should be audible");
+        assert!(data.chunks_exact(4).any(|f| f[2].abs() > 0.05), "cue blend should be audible");
+        assert!(max_diff < 1e-4, "cue/master blend phase mismatch: max diff {max_diff}");
+        assert_eq!(e.cue_delay.len(), e.limiter_dsp.latency_frames());
+    }
+
+    #[test]
+    fn limiter_toggle_reprimes_lookahead_latency() {
+        let constant = || {
+            let buf = Arc::new(TrackBuf { track_id: 5, samples: Arc::new(vec![0.1f32; 48000 * 5 * 2]), sr: 48000, bpm: 120.0, first_beat: 0.0 });
+            buf
+        };
+        let first_nonzero = |d: &[f32]| d.chunks_exact(2).position(|c| c[0].abs() > 0.01).unwrap();
+        let mut data = vec![0f32; 480 * 2];
+        // 0.1 deck signal * 0.85 master headroom, below the limiter ceiling.
+        let settled = 0.085f32;
+
+        // Limiter on from the start: the look-ahead delays the deck start by `lat` frames.
+        let (mut e_on, tx_on) = perf_engine();
+        let lat = e_on.limiter_dsp.latency_frames();
+        tx_on.send(Cmd::Load { deck: 0, buf: constant(), pos_sec: 0.0 }).unwrap();
+        tx_on.send(Cmd::Play(0)).unwrap();
+        e_on.process(&mut data, 2);
+        assert_eq!(first_nonzero(&data), lat);
+        assert!(data.chunks_exact(2).skip(lat + 300).all(|c| (c[0] - settled).abs() < 2e-3), "on: {:?}", data[(lat + 350) * 2]);
+
+        // Limiter off from the start: no look-ahead, audio is immediate.
+        let (mut e, tx) = perf_engine();
+        tx.send(Cmd::SetLimiter(false)).unwrap();
+        tx.send(Cmd::Load { deck: 0, buf: constant(), pos_sec: 0.0 }).unwrap();
+        tx.send(Cmd::Play(0)).unwrap();
+        e.process(&mut data, 2);
+        assert_eq!(first_nonzero(&data), 0, "off should not be delayed");
+        // Let the deck settle, then switch the limiter on: the delay line re-primes,
+        // so the start is delayed by `lat` and then continues at the same level.
+        e.process(&mut data, 2);
+        tx.send(Cmd::SetLimiter(true)).unwrap();
+        e.process(&mut data, 2);
+        assert_eq!(first_nonzero(&data), lat, "enabling the limiter must re-prime the look-ahead");
+        assert!(data.chunks_exact(2).skip(lat + 20).all(|c| (c[0] - settled).abs() < 2e-3), "re-enabled: {:?}", data[(lat + 50) * 2]);
+        // And off again: audio is immediate once more.
+        tx.send(Cmd::SetLimiter(false)).unwrap();
+        e.process(&mut data, 2);
+        assert_eq!(first_nonzero(&data), 0);
+        assert_eq!(e.cue_delay.len(), lat);
     }
 }
