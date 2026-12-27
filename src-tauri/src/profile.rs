@@ -33,6 +33,8 @@ pub struct TrackProfile {
     pub genre: String,
     pub bpm: f64,
     pub bpm_stability: BpmStability,
+    /// Alias used by the DJ playbook (`profile.stability`).
+    pub stability: BpmStability,
     pub grid_fit: f32,
     pub camelot: String,
     pub energy: f32,
@@ -61,6 +63,7 @@ pub fn build(t: &Track, a: &Analysis, vocal: &VocalState) -> TrackProfile {
         genre: t.genre.clone(),
         bpm: a.bpm,
         bpm_stability: a.bpm_stability,
+        stability: a.bpm_stability,
         grid_fit: a.grid_fit,
         camelot: a.camelot.clone(),
         energy: a.energy,
@@ -121,6 +124,7 @@ mod tests {
         let a = analysis();
         let p = build(&t, &a, &VocalState::Unknown);
         assert_eq!((p.id, p.bpm, p.bpm_stability, p.phrase_anchor), (7, 128.0, BpmStability::Quantized, 4));
+        assert_eq!(p.stability, p.bpm_stability, "playbook alias matches bpm_stability");
         assert_eq!(p.lufs, Some(-8.2));
         assert_eq!(p.drop_bars, vec![12]);
         assert!(p.buildups.is_empty(), "flat energy/highs before the drop is not a buildup");

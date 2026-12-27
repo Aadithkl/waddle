@@ -41,6 +41,18 @@ pub struct ArmedInfo {
     pub rev: u64,
 }
 
+/// Remember the last (up to 3) transition styles for the soft cooldown, like `arm()`:
+/// consecutive repeats are recorded once so the armed pair's style is never over-counted
+/// and older styles are not evicted early.
+fn push_recent_style(recent: &mut Vec<automix::Style>, style: automix::Style) {
+    if recent.last().copied() != Some(style) {
+        recent.push(style);
+        while recent.len() > 3 {
+            recent.remove(0);
+        }
+    }
+}
+
 /// How a mix fits harmonically: the KEY SHIFT for the incoming track and whether the
 /// outgoing vocal can ride over the new drop.
 pub struct Harmony {
@@ -94,7 +106,8 @@ impl Core {
             if crate::stems::is_separated(id) {
                 let cached = self.dj.lock().vocal_spans.get(&id).cloned();
                 let spans = cached.or_else(|| {
-                    let sp = crate::stems::vocal_spans(id, &t.path)?;
+                    // Cache-only read: never decode vocals.flac synchronously on the planner path.
+                    let sp = crate::stems::cached_vocal_spans(id, &t.path)?;
                     self.dj.lock().vocal_spans.insert(id, sp.clone());
                     Some(sp)
                 });
@@ -2233,20 +2246,25 @@ impl Core {
             let dj = self.dj.lock();
             (dj.recent_styles.clone(), dj.recent_fx.clone())
         };
+        let armed = if keep_armed {
+            let dj = self.dj.lock();
+            dj.armed.as_ref().map(|a| (a.from, a.to, a.resolved.style))
+        } else {
+            None
+        };
+        if let Some((_, _, style)) = armed {
+            // Keep the armed pair first in the cooldown history exactly once (arm() already
+            // recorded it; push_recent_style dedupes so it is neither over-counted nor drops
+            // an older recent style from the 3-item window).
+            push_recent_style(&mut recent, style);
+        }
         for w in order.windows(2) {
             let (from, to) = (w[0], w[1]);
             let (Some(ft), Some(tt), Ok(fa), Ok(ta)) = (self.lib.track(from), self.lib.track(to), self.analysis_of(from), self.analysis_of(to)) else { continue };
             let master = self.expected_master_bpm(from);
             let master = if master > 0.0 { master } else { fa.bpm };
-            if keep_armed {
-                let armed_style = self.dj.lock().armed.as_ref().filter(|a| a.from == from && a.to == to).map(|a| a.resolved.style);
-                if let Some(style) = armed_style {
-                    recent.push(style);
-                    if recent.len() > 3 {
-                        recent.remove(0);
-                    }
-                    continue; // armed transition keeps its plan + revision untouched
-                }
+            if keep_armed && armed.is_some_and(|(f, t, _)| f == from && t == to) {
+                continue; // armed transition keeps its plan + revision untouched
             }
             let gate = self.gate_ctx(from, to, false);
             let mut plan = automix::choose_plan(family, &ft, &tt, &fa, &ta, master, &gate.vocal_from, &gate.vocal_to, &recent, &recent_fx);
@@ -2268,12 +2286,9 @@ impl Core {
                     Err(e) => notes.push(format!("override for #{to} ignored: {e}")),
                 }
             }
-            recent.push(plan.style);
-            if recent.len() > 3 {
-                recent.remove(0);
-            }
             match self.plan_transition(plan) {
                 Ok(r) => {
+                    push_recent_style(&mut recent, r.style);
                     let gates: Vec<String> = r.gates.iter().filter(|g| g.auto_corrected || g.gate == "tempo_stretch" || g.gate == "unsynced_drop_swap").map(|g| format!(" [{}: {}]", g.gate, g.detail)).collect();
                     notes.push(format!(
                         "#{from} → #{to} {}: {} over {} bars from bar {}{}{}{}",
@@ -3105,12 +3120,7 @@ impl Core {
             while dj.recent_fx.len() > 3 {
                 dj.recent_fx.remove(0);
             }
-            if dj.recent_styles.last().copied() != Some(resolved.style) {
-                dj.recent_styles.push(resolved.style);
-                while dj.recent_styles.len() > 3 {
-                    dj.recent_styles.remove(0);
-                }
-            }
+            push_recent_style(&mut dj.recent_styles, resolved.style);
         }
         self.engine.send(Cmd::Arm(Box::new(compiled)));
         let info = ArmedInfo {
@@ -3440,5 +3450,23 @@ mod transition_tests {
         assert_eq!(super::saved_transition_sample(&dir, "Downloads/riser.wav"), Some(path.clone()));
         assert_eq!(super::saved_transition_sample(&dir, "Downloads/other.wav"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recent_style_tests {
+    use super::*;
+
+    #[test]
+    fn armed_style_is_not_over_counted_or_evicted() {
+        let mut recent = vec![automix::Style::Blend, automix::Style::DropSwap];
+        // set_style_family re-encounters the already-armed style: the plain push used to
+        // duplicate it and evict Blend from the 3-item cooldown window.
+        push_recent_style(&mut recent, automix::Style::DropSwap);
+        assert_eq!(recent, vec![automix::Style::Blend, automix::Style::DropSwap]);
+        push_recent_style(&mut recent, automix::Style::Cut);
+        assert_eq!(recent, vec![automix::Style::Blend, automix::Style::DropSwap, automix::Style::Cut]);
+        push_recent_style(&mut recent, automix::Style::EchoOut);
+        assert_eq!(recent, vec![automix::Style::DropSwap, automix::Style::Cut, automix::Style::EchoOut]);
     }
 }

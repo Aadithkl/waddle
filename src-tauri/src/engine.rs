@@ -2647,7 +2647,8 @@ mod tests {
         let (tx, rx) = bounded(64);
         let (gtx, _grx) = bounded(64);
         let mut e = Engine::new(out_sr, rx, gtx, Arc::new(Mutex::new(EngineStatus::default())));
-        let fa = fake_analysis(174.0, 0.21, 40);
+        let mut fa = fake_analysis(174.0, 0.21, 40);
+        fa.phrase_anchor = 4; // bar 12 is a phrase boundary (4 + 8)
         let ta = fake_analysis(172.0, 0.5, 64);
         tx.send(Cmd::Load { deck: 0, buf: buf(1, &fa, 44100), pos_sec: fa.first_beat + 10.0 * 240.0 / 174.0 }).unwrap();
         tx.send(Cmd::Load { deck: 1, buf: buf(2, &ta, 44100), pos_sec: 0.0 }).unwrap();
@@ -3234,8 +3235,10 @@ mod tests {
         let (tx, rx) = bounded(64);
         let (gtx, _grx) = bounded(64);
         let mut e = Engine::new(sr, rx, gtx, Arc::new(Mutex::new(EngineStatus::default())));
-        let dnb = fake_analysis(174.0, 0.3, 64);
-        let house = fake_analysis(128.0, 0.1, 64);
+        let mut dnb = fake_analysis(174.0, 0.3, 64);
+        dnb.phrase_anchor = 4; // bar 12 is a phrase boundary (4 + 8)
+        let mut house = fake_analysis(128.0, 0.1, 64);
+        house.phrase_anchor = 4; // bar 4 is a phrase boundary (4 + 0)
         tx.send(Cmd::Load { deck: 0, buf: buf(1, &dnb, 44100), pos_sec: dnb.first_beat + 10.0 * 240.0 / 174.0 }).unwrap();
         tx.send(Cmd::Load { deck: 1, buf: buf(2, &house, 44100), pos_sec: 0.0 }).unwrap();
         tx.send(Cmd::Play(0)).unwrap();
@@ -3405,5 +3408,25 @@ mod tests {
         e.process(&mut data, 2);
         assert_eq!(first_nonzero(&data), 0);
         assert_eq!(e.cue_delay.len(), lat);
+    }
+
+    #[test]
+    fn two_loud_tracks_overlapping_stay_under_the_master_ceiling() {
+        let (mut e, tx) = perf_engine();
+        let loud = |id: i64| Arc::new(TrackBuf { track_id: id, samples: Arc::new(vec![0.9f32; 48000 * 3 * 2]), sr: 48000, bpm: 120.0, first_beat: 0.0, trim: 1.0 });
+        tx.send(Cmd::Load { deck: 0, buf: loud(1), pos_sec: 0.0 }).unwrap();
+        tx.send(Cmd::Load { deck: 1, buf: loud(2), pos_sec: 0.0 }).unwrap();
+        tx.send(Cmd::Play(0)).unwrap();
+        tx.send(Cmd::Play(1)).unwrap();
+        let out = run_secs(&mut e, 0.2);
+        let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let ceiling = e.limiter_dsp.ceiling();
+        assert!(peak <= ceiling + 1e-3, "peak {peak} exceeded the limiter ceiling {ceiling}");
+        assert!(peak > ceiling * 0.9, "two full-scale tracks should drive the limiter (peak {peak})");
+        // A -14 LUFS track with near-full-scale peaks gets no positive trim (headroom guard).
+        let mut a = fake_analysis(120.0, 0.0, 8);
+        a.lufs = -14.0;
+        a.peak_db = -0.2;
+        assert!(crate::analysis::trim_gain(&a) <= 1.0, "trim must respect the -1 dBFS peak headroom");
     }
 }

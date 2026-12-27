@@ -355,6 +355,9 @@ fn run_job(src: i64, track: &crate::library::Track, dir: &Path, first_sec: f64, 
         bail!("stem separation finished without output");
     }
     if !voc.is_empty() {
+        // Cache the 250 ms vocal mask while the full vocal buffer is already in memory,
+        // so the planner reads a tiny JSON cache instead of decoding vocals.flac on the hot path.
+        let _ = save_vocal_spans(src, &track.path, &voc, stem_sr);
         // the whole song is in memory already: no need to read the files back
         let mut c = PARTS.lock();
         c.retain(|p| p.0 != src);
@@ -713,6 +716,20 @@ pub fn vocal_spans_file(src: i64, src_path: &str) -> Option<PathBuf> {
     Some(stem_dir(src, src_path).ok()?.join("vocal-spans.json"))
 }
 
+fn valid_vocal_spans(sp: &VocalSpans) -> bool {
+    sp.version == VOCAL_SPAN_VERSION && (sp.hop_sec - VOCAL_SPAN_HOP_SEC).abs() < 1e-6 && !sp.active.is_empty()
+}
+
+/// Read only the cached 250 ms vocal spans (`vocal-spans.json`), without ever decoding
+/// `vocals.flac`. Safe for the planner/AI hot path; missing or stale caches return None and
+/// get filled asynchronously by `prepare_next` / stem loading.
+pub fn cached_vocal_spans(src: i64, src_path: &str) -> Option<VocalSpans> {
+    let dir = stem_dir(src, src_path).ok()?;
+    let data = std::fs::read(dir.join("vocal-spans.json")).ok()?;
+    let sp: VocalSpans = serde_json::from_slice(&data).ok()?;
+    valid_vocal_spans(&sp).then_some(sp)
+}
+
 /// Compute + cache `vocal-spans.json` from an already decoded vocal buffer, so preparing a
 /// separated track never leaves the planner decoding FLAC on the hot path.
 pub fn save_vocal_spans(src: i64, src_path: &str, voc: &[f32], sr: u32) -> Option<VocalSpans> {
@@ -727,23 +744,26 @@ pub fn save_vocal_spans(src: i64, src_path: &str, voc: &[f32], sr: u32) -> Optio
 
 /// Cached 250 ms vocal spans of a separated track: read `vocal-spans.json`, or compute and
 /// cache it from the cached `vocals.flac` (version checked). None until the stems exist.
+/// Prefer [`cached_vocal_spans`] on latency-sensitive paths; this one is the explicit
+/// slow-path fallback for one-off callers and old caches.
 pub fn vocal_spans(src: i64, src_path: &str) -> Option<VocalSpans> {
-    let dir = stem_dir(src, src_path).ok()?;
-    let path = dir.join("vocal-spans.json");
-    if let Ok(data) = std::fs::read(&path) {
-        if let Ok(sp) = serde_json::from_slice::<VocalSpans>(&data) {
-            if sp.version == VOCAL_SPAN_VERSION && (sp.hop_sec - VOCAL_SPAN_HOP_SEC).abs() < 1e-6 && !sp.active.is_empty() {
-                return Some(sp);
-            }
-        }
+    if let Some(sp) = cached_vocal_spans(src, src_path) {
+        return Some(sp);
     }
+    let dir = stem_dir(src, src_path).ok()?;
     let voc = dir.join("vocals.flac");
     if !voc.exists() {
         return None;
     }
     let d = crate::decode::decode_file(&voc).ok()?;
     let sp = compute_vocal_spans(&d.samples, d.sample_rate);
-    let _ = std::fs::write(&path, serde_json::to_vec(&sp).ok()?);
+    let path = dir.join("vocal-spans.json");
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&sp) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
     Some(sp)
 }
 

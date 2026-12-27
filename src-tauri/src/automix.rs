@@ -226,7 +226,7 @@ fn default_source() -> String {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct GateEvent {
     /// Short machine name: tempo, tempo_stretch, drifting, vocal_clash, vocal_unknown,
-    /// low_eq, play_floor, drop_missing, unsynced_drop_swap.
+    /// off_phrase, melodic_clash, low_eq, play_floor, drop_missing, unsynced_drop_swap.
     pub gate: &'static str,
     pub detail: String,
     /// Style / placement the gate fell back to (empty when nothing changed).
@@ -527,6 +527,23 @@ pub fn compiled_low_violation(plan: &TransitionPlan, r: &ResolvedPlan, to: &Anal
     low_eq_violation(&c)
 }
 
+fn dedup_gates(gates: &mut Vec<GateEvent>) {
+    let mut seen: Vec<GateEvent> = Vec::new();
+    gates.retain(|g| {
+        if seen.iter().any(|s| s == g) {
+            false
+        } else {
+            seen.push(g.clone());
+            true
+        }
+    });
+}
+
+fn dedup_warnings(warnings: &mut Vec<String>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    warnings.retain(|w| seen.insert(w.clone()));
+}
+
 /// Resolve with guardrails AND enforce the low-EQ validator: AI/auto plans with conflicting
 /// low lanes get those automation overrides stripped, or fall back to echo_out if the style
 /// itself holds both lows up; human plans only get a warning. Pure — `Core::plan_transition`
@@ -555,21 +572,73 @@ pub fn resolve_checked(plan: &mut TransitionPlan, from: &Analysis, to: &Analysis
             resolved = r2;
         }
     }
+    dedup_gates(&mut resolved.gates);
+    dedup_warnings(&mut resolved.warnings);
     resolved
 }
 
 // ---------------------------------------------------------------- scoring
 
-fn style_weights(style: Style) -> [f32; 4] {
-    // [bpm, key, spectral/mid clearance, structural]
+/// Scoring weights `[bpm, key, spectral/mid clearance, structural]`.
+/// `FilterSweep` is beat-matched, so it carries the blend BPM weight. `EchoOut` is
+/// structurally scored as a hard exit by default, and with the Open-Format family it takes
+/// the Open-Format weights (the same low-BPM-priority row as `Brake`).
+fn style_weights(style: Style, family: StyleFamily) -> [f32; 4] {
     match style {
         Style::Blend | Style::BassSwap => [0.30, 0.30, 0.25, 0.15],
+        Style::FilterSweep => [0.30, 0.25, 0.25, 0.20],
+        Style::EchoOut if family == StyleFamily::OpenFormat => [0.10, 0.15, 0.25, 0.50],
         Style::Cut | Style::EchoOut => [0.15, 0.10, 0.15, 0.60],
-        Style::FilterSweep | Style::Brake => [0.10, 0.15, 0.25, 0.50],
+        Style::Brake => [0.10, 0.15, 0.25, 0.50],
         Style::Selector => [0.00, 0.20, 0.10, 0.70],
         Style::DropSwap => [0.25, 0.15, 0.10, 0.50],
         Style::Custom => [0.25, 0.25, 0.25, 0.25],
     }
+}
+
+/// End of the first drop section (what a Quick-Cut listener hears as the first hook/drop),
+/// in bars. None when the track has no detected drop.
+pub fn first_drop_end(a: &Analysis) -> Option<f64> {
+    let d = first_drop(a)?;
+    a.sections
+        .iter()
+        .find(|s| s.kind == "drop" && s.start_bar as f64 <= d + 0.01 && d < s.end_bar as f64)
+        .or_else(|| a.sections.iter().find(|s| s.kind == "drop" && s.start_bar >= 4))
+        .map(|s| s.end_bar as f64)
+}
+
+/// End bar of a long (>8-bar) sparse intro, when the incoming track starts with one.
+pub fn long_sparse_intro_end(a: &Analysis) -> Option<f64> {
+    let first = a.sections.first()?;
+    (first.kind == "intro" && first.start_bar == 0 && first.end_bar > 8).then_some(first.end_bar as f64)
+}
+
+/// Count the overlap bars where both tracks have dense midrange (`bar_mid > 0.5`).
+fn dense_mid_overlap_bars(fa: &Analysis, ta: &Analysis, mix_out: f64, mix_in: f64, length: f64) -> usize {
+    let bars = length.ceil().max(0.0) as usize;
+    let mo = mix_out.floor().max(0.0) as usize;
+    let mi = mix_in.floor().max(0.0) as usize;
+    (0..bars)
+        .filter(|k| {
+            fa.bar_mid.get(mo + k).copied().unwrap_or(0.0) > 0.5
+                && ta.bar_mid.get(mi + k).copied().unwrap_or(0.0) > 0.5
+        })
+        .count()
+}
+
+/// Nearest anchored phrase boundary (`phrase_anchor + 8k`) to `bar`, clamped into `[min_bar, max_bar]`.
+fn anchored_near(a: &Analysis, bar: f64, min_bar: f64, max_bar: f64) -> Option<f64> {
+    if max_bar < min_bar {
+        return None;
+    }
+    let anchor = (a.phrase_anchor % 8) as f64;
+    let k0 = ((min_bar - anchor) / 8.0).ceil().max(0.0) as i64;
+    let k1 = ((max_bar - anchor) / 8.0).floor() as i64;
+    if k1 < k0 {
+        return None;
+    }
+    let k = ((bar - anchor) / 8.0).round() as i64;
+    Some(anchor + 8.0 * k.clamp(k0, k1) as f64)
 }
 
 fn mean_bar(v: &[f32], from: f64, n: f64) -> Option<f32> {
@@ -608,8 +677,25 @@ fn anchored_boundaries(a: &Analysis, from: f64, to: f64) -> Vec<f64> {
 
 /// Score a resolved plan (higher = better). Shared by `score_style` (default placement) and
 /// `choose_plan` (candidate cue pairs).
-#[allow(clippy::too_many_arguments)]
 pub fn score_resolved(
+    plan: &TransitionPlan,
+    r: &ResolvedPlan,
+    from: &Track,
+    to: &Track,
+    fa: &Analysis,
+    ta: &Analysis,
+    master_bpm: f64,
+    va: &VocalState,
+    vb: &VocalState,
+    recent_styles: &[Style],
+    recent_fx: &[FxKind],
+) -> f32 {
+    score_resolved_in(StyleFamily::Auto, plan, r, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_resolved_in(
+    family: StyleFamily,
     _plan: &TransitionPlan,
     r: &ResolvedPlan,
     from: &Track,
@@ -649,7 +735,7 @@ pub fn score_resolved(
         Style::DropSwap => if both_drops { if buildups(fa).is_empty() { 0.75 } else { 1.0 } } else { 0.1 },
         Style::Custom => 0.4,
     };
-    let w = style_weights(style);
+    let w = style_weights(style, family);
     let mut score = w[0] * s_bpm + w[1] * s_key + w[2] * s_spec + w[3] * s_struct;
     // placement shaping (small, soft): anchored-phrase exits are preferred; very early
     // exits are mildly discouraged (never blocked)
@@ -672,6 +758,22 @@ pub fn score_resolved(
     let de = to.energy.unwrap_or(5.0) - from.energy.unwrap_or(5.0);
     if de >= 1.5 && matches!(style, Style::BassSwap | Style::Cut | Style::DropSwap) {
         score += 0.05;
+    }
+    // Quick-Cut pacing: favor exiting right after the first drop/hook and penalize cutting
+    // into a long (>8-bar) sparse intro on the incoming track.
+    if family == StyleFamily::QuickCut && matches!(style, Style::Cut | Style::EchoOut | Style::Brake) {
+        if let Some(end) = first_drop_end(fa) {
+            if (r.mix_out_bar - end).abs() < 1.0 {
+                score += 0.20;
+            } else if r.mix_out_bar > end + 16.0 {
+                score -= 0.03;
+            }
+        }
+        if let Some(intro_end) = long_sparse_intro_end(ta) {
+            if r.mix_in_bar + 0.25 < intro_end {
+                score -= 0.25;
+            }
+        }
     }
     // soft cooldown: only high-impact styles repeating in the last 3 (blend/bass_swap/selector never)
     if style.high_impact() && recent_styles.iter().rev().take(3).any(|s| *s == style) {
@@ -700,19 +802,36 @@ pub fn score_style(
     recent_styles: &[Style],
     recent_fx: &[FxKind],
 ) -> f32 {
+    score_style_in(StyleFamily::Auto, style, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_style_in(
+    family: StyleFamily,
+    style: Style,
+    from: &Track,
+    to: &Track,
+    fa: &Analysis,
+    ta: &Analysis,
+    master_bpm: f64,
+    va: &VocalState,
+    vb: &VocalState,
+    recent_styles: &[Style],
+    recent_fx: &[FxKind],
+) -> f32 {
     let gate = GateCtx { vocal_from: va.clone(), vocal_to: vb.clone(), human: false };
     let p = auto_plan(from, to, style);
     let r = resolve_with(&p, fa, ta, master_bpm, &gate);
     if r.style != style {
         return f32::MIN / 4.0;
     }
-    score_resolved(&p, &r, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx)
+    score_resolved_in(family, &p, &r, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx)
 }
 
 /// Candidate placements for a style: the default placement plus anchored-phrase / drop cue
 /// pairs around it (builds landing on the incoming drop, exits on phrase boundaries, aligned
 /// drop pairs for drop_swap). Kept intentionally small (≤ 24 per style).
-fn candidate_plans(style: Style, from: &Track, to: &Track, fa: &Analysis, ta: &Analysis, master_bpm: f64) -> Vec<TransitionPlan> {
+fn candidate_plans(family: StyleFamily, style: Style, from: &Track, to: &Track, fa: &Analysis, ta: &Analysis, master_bpm: f64) -> Vec<TransitionPlan> {
     let base = auto_plan(from, to, style);
     let mut out = vec![base.clone()];
     if style == Style::Selector || style == Style::Custom {
@@ -770,12 +889,33 @@ fn candidate_plans(style: Style, from: &Track, to: &Track, fa: &Analysis, ta: &A
             let lo = (r0.mix_out_bar - 16.0).max(0.0);
             let hi = (r0.mix_out_bar + 16.0).min((from_bars - len).max(0.0));
             outs.extend(anchored_boundaries(fa, lo, hi).into_iter().filter(|b| *b + len <= from_bars + 1e-9));
+            if family == StyleFamily::QuickCut {
+                // Quick-Cut exits right after the first drop/hook (~60–90 s) instead of the
+                // default second-drop handoff; include that cue and its nearby phrase boundaries.
+                if let Some(end) = first_drop_end(fa) {
+                    if end + len <= from_bars + 1e-9 {
+                        outs.push(end);
+                    }
+                    let qlo = (end - 8.0).max(0.0);
+                    let qhi = (end + 8.0).min((from_bars - len).max(0.0));
+                    outs.extend(anchored_boundaries(fa, qlo, qhi).into_iter().filter(|b| *b + len <= from_bars + 1e-9));
+                }
+            }
             outs.sort_by(|a, b| a.total_cmp(b));
             outs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             for mo in outs {
+                if out.len() >= 24 {
+                    break;
+                }
                 let mut p = base.clone();
                 p.mix_out_bar = Some(mo);
                 p.mix_in_bar = Some(r0.mix_in_bar);
+                if family == StyleFamily::QuickCut {
+                    // Enter on the incoming drop (never inside a long sparse intro).
+                    if let Some(d) = first_drop(ta) {
+                        p.mix_in_bar = Some(d);
+                    }
+                }
                 out.push(p);
             }
         }
@@ -825,16 +965,16 @@ pub fn choose_plan(
         }
         let mut best: Option<(TransitionPlan, f32)> = None;
         for style in order {
-            if score_style(style, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx) <= f32::MIN / 8.0 {
+            if score_style_in(family, style, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx) <= f32::MIN / 8.0 {
                 continue;
             }
-            for cand in candidate_plans(style, from, to, fa, ta, master_bpm) {
+            for cand in candidate_plans(family, style, from, to, fa, ta, master_bpm) {
                 let is_base = cand.mix_in_bar.is_none() && cand.mix_out_bar.is_none() && cand.bass_swap_bar.is_none();
                 let r = resolve_with(&cand, fa, ta, master_bpm, &gate);
                 if r.style != style {
                     continue;
                 }
-                let mut sc = score_resolved(&cand, &r, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx);
+                let mut sc = score_resolved_in(family, &cand, &r, from, to, fa, ta, master_bpm, va, vb, recent_styles, recent_fx);
                 if !is_base {
                     sc -= 0.0005; // ties keep the default placement
                 }
@@ -990,9 +1130,14 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
     let mut gates: Vec<GateEvent> = Vec::new();
     let mut style = plan.style;
 
+    let (rate, synced) = sync_rate(master_bpm, to.bpm);
+
     // ---- drifting grid: beat-matched styles fall back to selector (full play, no beat-match:
-    // organic/live tracks shouldn't get a tempo-synced echo wash)
-    if style.beatmatched() && (from.bpm_stability == crate::analysis::BpmStability::Drifting || to.bpm_stability == crate::analysis::BpmStability::Drifting) {
+    // organic/live tracks shouldn't get a tempo-synced echo wash). An unsynced drop_swap has no
+    // overlap to drift and stays a clean hard cut at native tempo.
+    let drifting = from.bpm_stability == crate::analysis::BpmStability::Drifting || to.bpm_stability == crate::analysis::BpmStability::Drifting;
+    let drifting_beatmatch = style.beatmatched() && drifting && !(style == Style::DropSwap && !synced);
+    if drifting_beatmatch {
         let bad = if to.bpm_stability == crate::analysis::BpmStability::Drifting { to } else { from };
         let ev = GateEvent {
             gate: "drifting",
@@ -1011,7 +1156,6 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
         });
     }
 
-    let (rate, synced) = sync_rate(master_bpm, to.bpm);
     if !synced && matches!(style, Style::Blend | Style::BassSwap | Style::FilterSweep) {
         let ev = GateEvent {
             gate: "tempo",
@@ -1069,7 +1213,8 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
                     mix_out_bar: mix_out,
                     mix_in_bar: mix_in,
                     length_bars: length,
-                    incoming_rate: rate,
+                    // beyond ±8% drop_swap is a clean unsynced cut at the incoming's native tempo
+                    incoming_rate: if synced { rate } else { 1.0 },
                     tempo_synced: synced,
                     master_bpm,
                     bass_swap_bar: None,
@@ -1099,6 +1244,19 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
     let mut mix_in = plan.mix_in_bar.unwrap_or(to.mix_in_bar as f64);
     let mut bass_swap_bar = None;
     let mut drop_at_bar = None;
+    // Explicit cues on AI/auto plans snap to the track's drop-anchored phrase grid
+    // (`phrase_anchor + 8k`); human edits keep their cue with a warning.
+    let mut off_phrase_changes: Vec<(&'static str, f64, f64)> = Vec::new();
+    if let Some(b) = plan.mix_in_bar {
+        if let Some(s) = anchored_near(to, b, 0.0, (to_bars - length).max(0.0)) {
+            if (s - b).abs() > 1e-6 {
+                off_phrase_changes.push(("mix_in_bar", b, s));
+                if !gate.human {
+                    mix_in = s;
+                }
+            }
+        }
+    }
     // phrasing (how pros mix EDM): the incoming track's build plays under the outgoing track's
     // drop, its own drop lands where the outgoing drop ends, the bass swapping on that downbeat,
     // and the outgoing track rings out for a few bars over it
@@ -1143,6 +1301,15 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
     };
     let mut mix_out = match plan.mix_out_bar {
         Some(b) => {
+            let mut b = b;
+            if let Some(s) = anchored_near(from, b, 0.0, (from_bars - length).max(0.0)) {
+                if (s - b).abs() > 1e-6 {
+                    off_phrase_changes.push(("mix_out_bar", b, s));
+                    if !gate.human {
+                        b = s;
+                    }
+                }
+            }
             if b < MIN_PLAY_BARS {
                 // informational only: short edits and peak-time cuts are deliberate moves
                 gates.push(GateEvent {
@@ -1163,6 +1330,49 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
     if mix_in < 0.0 || mix_in > to_bars - length {
         mix_in = 0.0;
         warnings.push("mix_in_bar out of range; using bar 0".into());
+    }
+    if !off_phrase_changes.is_empty() {
+        let moved: Vec<String> = off_phrase_changes.iter().map(|(name, old, new)| format!("{name} {old:.2} -> {new:.0}")).collect();
+        if gate.human {
+            let detail = format!("{} off the drop-anchored phrase grid (kept: human edit)", moved.join(", "));
+            warnings.push(detail.clone());
+            gates.push(GateEvent { gate: "off_phrase", detail, fallback: String::new(), auto_corrected: false });
+        } else {
+            gates.push(GateEvent {
+                gate: "off_phrase",
+                detail: format!("snapped {} to the drop-anchored phrase grid (phrase_anchor + 8k)", moved.join(", ")),
+                fallback: "phrase-aligned cues".into(),
+                auto_corrected: true,
+            });
+        }
+    }
+
+    // ---- melodic clash gate: key clash plus dense midrange on both sides for > 4 bars
+    let kd = key_distance(&from.camelot, &to.camelot);
+    if kd > 2 {
+        let dense = dense_mid_overlap_bars(from, to, mix_out, mix_in, length);
+        if dense > 4 {
+            if !gate.human {
+                // Shorten the overlap to 4 bars (at most) so at most 4 bars can still clash;
+                // other gates (e.g. vocal_clash) may still route the shortened plan to echo_out.
+                let mut p2 = plan.clone();
+                p2.length_bars = Some(4.0);
+                p2.bass_swap_bar = None;
+                let mut r2 = resolve_with(&p2, from, to, master_bpm, gate);
+                let fb = if r2.style == Style::EchoOut { "echo_out".to_string() } else { format!("{:.0}-bar overlap", r2.length_bars) };
+                let ev = GateEvent {
+                    gate: "melodic_clash",
+                    detail: format!("key clash (key_distance {kd}) with dense mids on both sides for {dense} of {length:.0} bars; shortened overlap to {:.0} bars", r2.length_bars),
+                    fallback: fb,
+                    auto_corrected: true,
+                };
+                r2.gates.insert(0, ev);
+                return r2;
+            }
+            let detail = format!("key clash (key_distance {kd}) with dense mids on both sides for {dense} of {length:.0} bars (kept: human edit)");
+            warnings.push(detail.clone());
+            gates.push(GateEvent { gate: "melodic_clash", detail, fallback: String::new(), auto_corrected: false });
+        }
     }
 
     // ---- vocal clash gate (blend styles): confirmed singing on both sides for > 2 bars
@@ -1691,11 +1901,14 @@ mod tests {
         let from = track(128, &[("intro", 0, 16), ("drop", 16, 48), ("breakdown", 48, 64), ("drop", 64, 96), ("outro", 96, 128)]);
         let to = track(128, &[("intro", 0, 32), ("drop", 32, 64), ("outro", 64, 128)]);
         let mut p = plan(Style::Blend);
+        p.source = "user".into(); // the DJ placed this point by hand: off-phrase is warn-only
         let (len, swap) = from_point(Style::Blend, 53.0, 128.0).unwrap();
         (p.mix_out_bar, p.length_bars, p.bass_swap_bar, p.vocal_out, p.vocal_carry) = (Some(53.0), Some(len), swap, true, Some(false));
-        let r = resolve(&p, &from, &to, 128.0);
-        assert_eq!((r.mix_out_bar, r.mix_in_bar, r.drop_at_bar), (53.0, 28.0, Some(4.0)), "on the DJ's bar, the new drop 4 bars in");
-        let c = compile(1, &p, &r, &to, 0, 1);
+        let rh = resolve_with(&p, &from, &to, 128.0, &GateCtx { human: true, ..Default::default() });
+        assert_eq!((rh.mix_out_bar, rh.mix_in_bar, rh.drop_at_bar), (53.0, 28.0, Some(4.0)), "on the DJ's bar, the new drop 4 bars in");
+        let g = rh.gates.iter().find(|g| g.gate == "off_phrase").expect("human off-phrase warning");
+        assert!(!g.auto_corrected && g.fallback.is_empty());
+        let c = compile(1, &p, &rh, &to, 0, 1);
         assert_eq!(c.trigger_beat, 212.0);
         let vol = c.lanes.iter().find(|l| l.deck == 0 && l.param == Param::Volume).unwrap();
         assert_eq!((vol.points[0], *vol.points.last().unwrap()), ((16.0, 1.0), (64.0, 0.0)), "fades over 12 of the 16 bars");
@@ -1888,6 +2101,13 @@ mod tests {
         assert_eq!((r2.incoming_rate, r2.tempo_synced), (1.0, false));
         assert!(r2.gates.iter().any(|g| g.gate == "unsynced_drop_swap"));
         assert!(!r2.gates.iter().any(|g| g.gate == "tempo"), "the tempo gate must not hijack drop_swap (unsynced_drop_swap owns it)");
+        // Drifting input with an unsynced drop_swap: still a clean hard cut (no overlap to drift).
+        let mut drifting_dnb = dnb.clone();
+        drifting_dnb.bpm_stability = crate::analysis::BpmStability::Drifting;
+        let r2d = resolve(&plan(Style::DropSwap), &from, &drifting_dnb, 128.0);
+        assert_eq!((r2d.style, r2d.incoming_rate, r2d.tempo_synced), (Style::DropSwap, 1.0, false));
+        assert!(r2d.gates.iter().any(|g| g.gate == "unsynced_drop_swap"));
+        assert!(!r2d.gates.iter().any(|g| g.gate == "drifting"));
         // no drop on the incoming track -> fallback echo_out
         let flat = track(128, &[("drop", 0, 128)]);
         let r3 = resolve(&plan(Style::DropSwap), &from, &flat, 128.0);
@@ -2131,5 +2351,115 @@ mod tests {
         assert_eq!(rh.style, Style::Blend);
         assert_eq!(ph.automation.len(), 2, "human automation untouched");
         assert!(rh.gates.iter().any(|g| g.gate == "low_eq" && !g.auto_corrected));
+    }
+
+    #[test]
+    fn family_weight_mapping_matches_roles() {
+        let w_blend = style_weights(Style::Blend, StyleFamily::Auto);
+        let w_filter = style_weights(Style::FilterSweep, StyleFamily::Auto);
+        assert_eq!(w_filter[0], w_blend[0], "FilterSweep carries the beatmatched/blend BPM weight");
+        assert!(w_filter[0] > 0.2);
+        let echo_auto = style_weights(Style::EchoOut, StyleFamily::Auto);
+        let echo_open = style_weights(Style::EchoOut, StyleFamily::OpenFormat);
+        let brake = style_weights(Style::Brake, StyleFamily::Auto);
+        assert_eq!(echo_open, brake, "EchoOut takes Open-Format weights under that family");
+        assert_ne!(echo_auto, echo_open);
+        assert!(echo_open[0] < echo_auto[0]);
+    }
+
+    #[test]
+    fn off_phrase_snaps_ai_cues_and_warns_on_human_edits() {
+        let mut from = track(128, &[("intro", 0, 16), ("drop", 16, 48), ("breakdown", 48, 64), ("drop", 64, 96), ("outro", 96, 128)]);
+        from.phrase_anchor = 4;
+        let mut to = track(128, &[("intro", 0, 16), ("drop", 16, 64), ("outro", 64, 128)]);
+        to.phrase_anchor = 4;
+        // anchor 4 -> phrase boundaries are 4, 12, 20, 28, 36, 44, ...
+        let mut p = plan(Style::Blend);
+        p.length_bars = Some(8.0);
+        p.mix_out_bar = Some(45.0);
+        p.mix_in_bar = Some(19.0);
+        let r = resolve(&p, &from, &to, 128.0);
+        assert_eq!((r.mix_out_bar, r.mix_in_bar), (44.0, 20.0), "AI cues snap to phrase_anchor + 8k");
+        let g = r.gates.iter().find(|g| g.gate == "off_phrase").expect("off_phrase gate");
+        assert!(g.auto_corrected && !g.fallback.is_empty());
+        // A human edit is kept with a warning-only gate and empty fallback.
+        let mut ph = p.clone();
+        ph.source = "user".into();
+        let gh = GateCtx { human: true, ..Default::default() };
+        let rh = resolve_with(&ph, &from, &to, 128.0, &gh);
+        assert_eq!((rh.mix_out_bar, rh.mix_in_bar), (45.0, 19.0));
+        let og = rh.gates.iter().find(|g| g.gate == "off_phrase").unwrap();
+        assert!(!og.auto_corrected && og.fallback.is_empty());
+        // Selector and DropSwap are exempt from the phrase grid.
+        let mut sel = plan(Style::Selector);
+        sel.mix_out_bar = Some(45.0);
+        assert!(!resolve(&sel, &from, &to, 128.0).gates.iter().any(|g| g.gate == "off_phrase"));
+        let mut ds = plan(Style::DropSwap);
+        ds.mix_out_bar = Some(17.0);
+        assert!(!resolve(&ds, &from, &to, 128.0).gates.iter().any(|g| g.gate == "off_phrase"));
+    }
+
+    #[test]
+    fn melodic_clash_shortens_or_falls_back_on_dense_discordant_blends() {
+        let mut from = track(128, &[("intro", 0, 16), ("drop", 16, 96), ("outro", 96, 128)]);
+        from.camelot = "8A".into();
+        from.bar_mid = vec![0.8; 128];
+        let mut to = track(128, &[("intro", 0, 32), ("drop", 32, 96), ("outro", 96, 128)]);
+        to.camelot = "11A".into(); // key_distance = 3 (> 2)
+        to.bar_mid = vec![0.8; 128];
+        let mut p = plan(Style::Blend);
+        p.length_bars = Some(16.0);
+        let r = resolve(&p, &from, &to, 128.0);
+        assert_eq!((r.style, r.length_bars), (Style::Blend, 4.0), "dense discordant mids shorten the overlap to 4 bars");
+        let g = r.gates.iter().find(|g| g.gate == "melodic_clash").expect("melodic_clash gate");
+        assert!(g.auto_corrected && g.fallback == "4-bar overlap");
+        // Close keys do not trigger.
+        let mut close = to.clone();
+        close.camelot = "9A".into();
+        let r2 = resolve(&p, &from, &close, 128.0);
+        assert_eq!(r2.style, Style::Blend);
+        assert!(!r2.gates.iter().any(|g| g.gate == "melodic_clash"));
+        // Sparse mids do not trigger.
+        let mut sparse = to.clone();
+        sparse.bar_mid = vec![0.2; 128];
+        let r3 = resolve(&p, &from, &sparse, 128.0);
+        assert_eq!(r3.style, Style::Blend);
+        assert!(!r3.gates.iter().any(|g| g.gate == "melodic_clash"));
+        // Human edit: warning only, overlap untouched, empty fallback.
+        let gh = GateCtx { human: true, ..Default::default() };
+        let rh = resolve_with(&p, &from, &to, 128.0, &gh);
+        assert_eq!((rh.style, rh.length_bars), (Style::Blend, 16.0));
+        let hg = rh.gates.iter().find(|g| g.gate == "melodic_clash").unwrap();
+        assert!(!hg.auto_corrected && hg.fallback.is_empty());
+    }
+
+    #[test]
+    fn quick_cut_exits_after_the_first_drop_and_avoids_long_intros() {
+        let from = Track { id: 1, bpm: Some(128.0), energy: Some(5.0), status: "ok".into(), ..Default::default() };
+        let to = Track { id: 2, bpm: Some(128.0), energy: Some(5.0), status: "ok".into(), ..Default::default() };
+        let mut fa = track(128, &[("intro", 0, 16), ("drop", 16, 48), ("breakdown", 48, 64), ("drop", 64, 96), ("outro", 96, 128)]);
+        fa.bar_energy = (0..128).map(|b| if b < 16 { 0.2 } else { 0.8 }).collect();
+        fa.bar_bass = fa.bar_energy.clone();
+        fa.bar_mid = vec![0.3; 128];
+        let mut ta = track(128, &[("intro", 0, 32), ("drop", 32, 96), ("outro", 96, 128)]);
+        ta.bar_mid = vec![0.3; 128];
+        let (va, vb) = (VocalState::Unknown, VocalState::Unknown);
+        let quick = choose_plan(StyleFamily::QuickCut, &from, &to, &fa, &ta, 128.0, &va, &vb, &[], &[]);
+        let gate = GateCtx { vocal_from: va.clone(), vocal_to: vb.clone(), human: false };
+        let qr = resolve_with(&quick, &fa, &ta, 128.0, &gate);
+        assert!(matches!(quick.style, Style::Cut | Style::EchoOut), "quick-cut style {:?}", quick.style);
+        assert!((qr.mix_out_bar - 48.0).abs() <= 4.0, "quick-cut exits after the first drop (~48), got {}", qr.mix_out_bar);
+        assert_eq!(qr.mix_in_bar, 32.0, "incoming cut lands on its drop, not in the long intro");
+        let auto = choose_plan(StyleFamily::Auto, &from, &to, &fa, &ta, 128.0, &va, &vb, &[], &[]);
+        let ar = resolve_with(&auto, &fa, &ta, 128.0, &gate);
+        assert!(qr.mix_out_bar <= ar.mix_out_bar, "quick-cut exits no later than the default handoff ({} vs {})", qr.mix_out_bar, ar.mix_out_bar);
+        // Entering inside a >8-bar sparse intro is penalized in scoring.
+        let long_intro = track(128, &[("intro", 0, 32), ("drop", 32, 96), ("outro", 96, 128)]);
+        let good_plan = TransitionPlan { mix_in_bar: Some(32.0), mix_out_bar: Some(48.0), length_bars: Some(1.0), ..auto_plan(&from, &to, Style::Cut) };
+        let bad_plan = TransitionPlan { mix_in_bar: Some(8.0), ..good_plan.clone() };
+        let good_r = resolve(&good_plan, &fa, &long_intro, 128.0);
+        let bad_r = resolve(&bad_plan, &fa, &long_intro, 128.0);
+        let score_of = |p: &TransitionPlan, r: &ResolvedPlan| score_resolved_in(StyleFamily::QuickCut, p, r, &from, &to, &fa, &long_intro, 128.0, &va, &vb, &[], &[]);
+        assert!(score_of(&good_plan, &good_r) > score_of(&bad_plan, &bad_r) + 0.2, "entering a long sparse intro should be penalized");
     }
 }
