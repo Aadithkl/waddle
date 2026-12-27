@@ -41,6 +41,9 @@ pub struct YtTrack {
     /// Library id if it's already been added.
     #[serde(default)]
     pub track_id: Option<i64>,
+    /// Original AAC (m4a) quality; measured from the fetched bytes on add.
+    #[serde(default)]
+    pub quality: crate::quality::Quality,
 }
 
 /// The yt-dlp command prefix: standalone exe on PATH first, then a python that actually
@@ -261,6 +264,7 @@ fn tracks_from_entries(entries: &[Value], min_secs: f64, limit: usize) -> Vec<Yt
             url: format!("https://www.youtube.com/watch?v={id}"),
             plays: e["view_count"].as_u64().unwrap_or(0),
             track_id: None,
+            quality: crate::quality::Quality::lossy("AAC", e["abr"].as_f64().or_else(|| e["tbr"].as_f64())),
         });
     }
     out
@@ -300,10 +304,28 @@ pub fn track(id: &str) -> Result<YtTrack> {
     let url = format!("https://www.youtube.com/watch?v={id}");
     let out = run_yt(&["--dump-json", "--no-warnings", "--no-update", &url])?;
     let v: Value = serde_json::from_str(out.trim()).map_err(|e| anyhow!("bad yt-dlp metadata: {e}"))?;
-    tracks_from_entries(std::slice::from_ref(&v), 0.0, 1)
+    let mut t = tracks_from_entries(std::slice::from_ref(&v), 0.0, 1)
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("that YouTube video can't be streamed (removed, private, or outside the playable length)"))
+        .ok_or_else(|| anyhow!("that YouTube video can't be streamed (removed, private, or outside the playable length)"))?;
+    // Best decodable AAC stream (m4a / mp4a): its bitrate is the quality we can deliver.
+    let mut best: Option<f64> = None;
+    if let Some(fmts) = v["formats"].as_array() {
+        for f in fmts {
+            let ext = f["ext"].as_str().unwrap_or("").to_ascii_lowercase();
+            let acodec = f["acodec"].as_str().unwrap_or("").to_ascii_lowercase();
+            if ext == "m4a" || acodec.starts_with("mp4a") {
+                if let Some(br) = f["abr"].as_f64().or_else(|| f["tbr"].as_f64()) {
+                    best = Some(best.map_or(br, |b| b.max(br)));
+                }
+            }
+        }
+    }
+    if best.is_none() {
+        best = v["abr"].as_f64().or_else(|| v["tbr"].as_f64());
+    }
+    t.quality = crate::quality::Quality::lossy("AAC", best);
+    Ok(t)
 }
 
 type Cache = Mutex<(HashMap<String, Arc<Vec<u8>>>, VecDeque<String>, u64)>;
