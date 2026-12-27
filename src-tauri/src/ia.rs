@@ -42,6 +42,9 @@ pub struct IaTrack {
     /// Library id if it's already been added.
     #[serde(default)]
     pub track_id: Option<i64>,
+    /// Codec / bitrate grade; low-quality lossy files are filtered out.
+    #[serde(default)]
+    pub quality: crate::quality::Quality,
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -110,12 +113,12 @@ fn num_str(v: &Value) -> Option<String> {
     }
 }
 
-/// Playable files of a release: MP3s first (in file order), then FLAC, size/duration capped.
-fn pick_files(md: &Value, min_secs: f64) -> Vec<(String, f64, u64)> {
+/// Playable files of a release, best quality first: lossless (FLAC/WAV/AIFF/ALAC)
+/// ahead of MP3/Ogg, higher bitrate first; lossy files under 128 kbps are rejected.
+fn pick_files(md: &Value, min_secs: f64) -> Vec<(String, f64, u64, crate::quality::Quality)> {
     let files = md["files"].as_array().cloned().unwrap_or_default();
-    let mut mp3: Vec<(String, f64, u64)> = Vec::new();
-    let mut flac: Vec<(String, f64, u64)> = Vec::new();
-    for f in &files {
+    let mut found: Vec<(usize, String, f64, u64, crate::quality::Quality)> = Vec::new();
+    for (order, f) in files.iter().enumerate() {
         let name = match f["name"].as_str() {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => continue,
@@ -128,14 +131,16 @@ fn pick_files(md: &Value, min_secs: f64) -> Vec<(String, f64, u64)> {
         if dur < min_secs || dur > MAX_SECONDS {
             continue;
         }
-        match f["format"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
-            "mp3" | "vbr mp3" => mp3.push((name, dur, size)),
-            "flac" => flac.push((name, dur, size)),
-            _ => {}
+        let fmt = f["format"].as_str().unwrap_or("");
+        let meta_kbps = num_str(&f["bitrate"]).and_then(|s| s.trim().parse::<f64>().ok());
+        let Some(q) = crate::quality::from_format(fmt, size, dur, meta_kbps) else { continue };
+        if q.low_quality {
+            continue; // reject 64/96 kbps derivatives and other worst-quality files
         }
+        found.push((order, name, dur, size, q));
     }
-    mp3.extend(flac);
-    mp3
+    found.sort_by(|a, b| b.4.rank().cmp(&a.4.rank()).then(a.0.cmp(&b.0)));
+    found.into_iter().map(|(_, name, dur, size, q)| (name, dur, size, q)).collect()
 }
 
 fn humanize_title(file_name: &str) -> String {
@@ -152,7 +157,7 @@ fn tracks_from_metadata(identifier: &str, md: &Value, plays: u64, per_item: usiz
     pick_files(md, min_secs)
         .into_iter()
         .take(per_item)
-        .map(|(name, duration, _)| IaTrack {
+        .map(|(name, duration, _, quality)| IaTrack {
             id: format!("ia:{identifier}/{name}"),
             title: humanize_title(&name),
             artist: artist.clone(),
@@ -167,6 +172,7 @@ fn tracks_from_metadata(identifier: &str, md: &Value, plays: u64, per_item: usiz
             url: format!("{API}/details/{identifier}"),
             plays,
             track_id: None,
+            quality,
         })
         .collect()
 }
@@ -326,18 +332,23 @@ mod tests {
                 {"name": "c_song_two.mp3", "format": "MP3", "size": "3100000", "length": "180"},
                 {"name": "d_tiny.mp3", "format": "MP3", "size": "3100000", "length": "00:10"},
                 {"name": "e_huge.mp3", "format": "MP3", "size": "99000000", "length": "03:00"},
+                {"name": "f_64k.mp3", "format": "64Kbps MP3", "size": "480000", "length": "60"},
             ]
         });
         let ts = tracks_from_metadata("rel1", &md, 42, 3, 30.0);
-        assert_eq!(ts.len(), 3, "mp3s first, flac fills; short/huge filtered");
-        assert_eq!(ts[2].id, "ia:rel1/a.flac");
-        assert_eq!(ts[0].id, "ia:rel1/b_song_one.mp3");
-        assert_eq!(raw_id(&ts[0].id), "rel1/b_song_one.mp3");
-        assert_eq!(ts[0].title, "b song one");
-        assert_eq!(ts[0].duration, 150.0);
-        assert_eq!(ts[0].license.as_deref(), Some("CC BY 4.0"));
-        assert_eq!(ts[0].plays, 42);
-        assert_eq!(ts[1].artist, "Some Artist");
+        assert_eq!(ts.len(), 3, "low-quality lossy files (64 kbps) are rejected; short/huge filtered");
+        assert_eq!(ts[0].id, "ia:rel1/a.flac", "lossless first");
+        assert!(ts[0].quality.lossless);
+        assert_eq!(ts[1].id, "ia:rel1/b_song_one.mp3", "higher-bitrate lossy next");
+        assert_eq!(raw_id(&ts[1].id), "rel1/b_song_one.mp3");
+        assert_eq!(ts[1].title, "b song one");
+        assert_eq!(ts[1].duration, 150.0);
+        assert_eq!(ts[1].license.as_deref(), Some("CC BY 4.0"));
+        assert_eq!(ts[1].plays, 42);
+        assert_eq!(ts[1].quality.bitrate_kbps, Some(160));
+        assert_eq!(ts[2].id, "ia:rel1/c_song_two.mp3");
+        assert_eq!(ts[2].artist, "Some Artist");
+        assert!(!ts[2].quality.low_quality && ts[2].quality.bitrate_kbps.unwrap() > 128);
     }
 
     #[test]

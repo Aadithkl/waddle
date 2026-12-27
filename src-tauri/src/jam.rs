@@ -43,6 +43,25 @@ pub struct JamTrack {
     /// Stream (or allowed download) URL to fetch the audio from.
     #[serde(default)]
     pub audio_url: String,
+    /// Grade of the selected format (FLAC preferred, then MP3 VBR, then 96k fallback).
+    #[serde(default)]
+    pub quality: crate::quality::Quality,
+}
+
+/// Jamendo URLs carry the format either as `format=flac` or `/download/track/<id>/flac/`.
+fn quality_from_url(url: &str) -> crate::quality::Quality {
+    let l = url.to_ascii_lowercase();
+    if l.contains("flac") {
+        crate::quality::Quality::lossless("FLAC")
+    } else if l.contains("mp32") {
+        crate::quality::Quality::lossy("MP3", Some(192.0))
+    } else if l.contains("ogg") {
+        crate::quality::Quality::lossy("Ogg Vorbis", Some(112.0))
+    } else if l.contains("mp31") {
+        crate::quality::Quality::lossy("MP3", Some(96.0))
+    } else {
+        crate::quality::Quality::unknown()
+    }
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -97,6 +116,7 @@ fn parse_with_min(t: &Value, min_secs: f64) -> Option<JamTrack> {
         url: s(&t["shareurl"]),
         plays: 0,
         track_id: None,
+        quality: quality_from_url(audio_url),
         audio_url: audio_url.to_string(),
     })
 }
@@ -146,6 +166,7 @@ pub fn search_min(query: &str, limit: usize, min_secs: f64) -> Result<Vec<JamTra
         .query("format", "json")
         .query("search", query)
         .query("limit", &(limit * 2).min(100).to_string())
+        .query("audioformat", "flac")
         .query("include", "licenses").query("include", "musicinfo")
         .call()
         .map_err(|e| anyhow!("Jamendo search failed: {}", scrub(e.to_string())))?
@@ -156,24 +177,35 @@ pub fn search_min(query: &str, limit: usize, min_secs: f64) -> Result<Vec<JamTra
     Ok(list.iter().filter_map(|t| parse_with_min(t, min_secs)).take(limit).collect())
 }
 
-pub fn track(id: &str) -> Result<JamTrack> {
-    let id = raw_id(id);
+fn track_with_format(id: &str, audioformat: &str) -> Result<Option<JamTrack>> {
     let v: Value = agent()
         .get(&format!("{API}/tracks/"))
         .query("client_id", &client_id()?)
         .query("format", "json")
         .query("id", id)
+        .query("audioformat", audioformat)
         .query("include", "licenses").query("include", "musicinfo")
         .call()
         .map_err(|e| anyhow!("Jamendo track {id}: {}", scrub(e.to_string())))?
         .into_json()
         .map_err(|e| anyhow!("Jamendo track {id}: {}", scrub(e.to_string())))?;
     check_headers(&v)?;
-    v["results"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|t| parse_with_min(t, 0.0))
-        .ok_or_else(|| anyhow!("that Jamendo track can't be streamed (removed, or outside the playable length)"))
+    Ok(v["results"].as_array().and_then(|a| a.first()).and_then(|t| parse_with_min(t, 0.0)))
+}
+
+/// Resolve a track in the best available format: FLAC first, then MP3 VBR (~192 kbps),
+/// and only fall back to the 96 kbps stream when neither is offered.
+pub fn track(id: &str) -> Result<JamTrack> {
+    let id = raw_id(id);
+    let mut last_err = None;
+    for fmt in ["flac", "mp32", "mp31"] {
+        match track_with_format(id, fmt) {
+            Ok(Some(t)) if !t.audio_url.is_empty() => return Ok(t),
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("that Jamendo track can't be streamed (removed, or outside the playable length)")))
 }
 
 type Cache = Mutex<(HashMap<String, (Arc<Vec<u8>>, String)>, VecDeque<String>)>;
@@ -190,7 +222,14 @@ pub fn fetch_audio_ext(id: &str) -> Result<(Arc<Vec<u8>>, String)> {
         return Ok(v.clone());
     }
     let t = track(id)?;
-    let ext = crate::decode::ext_from_url(&t.audio_url).unwrap_or_else(|| "mp3".to_string());
+    let l = t.audio_url.to_ascii_lowercase();
+    let ext = if t.quality.lossless {
+        "flac".to_string()
+    } else if l.contains("ogg") {
+        "ogg".to_string()
+    } else {
+        crate::decode::ext_from_url(&t.audio_url).unwrap_or_else(|| "mp3".to_string())
+    };
     let resp = agent()
         .get(&t.audio_url)
         .call()

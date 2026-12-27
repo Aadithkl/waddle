@@ -42,6 +42,9 @@ pub struct AudiusTrack {
     /// Library id if it's already been added.
     #[serde(default)]
     pub track_id: Option<i64>,
+    /// Stream quality (Audius serves a 320 kbps MP3 transcode; measured on add).
+    #[serde(default)]
+    pub quality: crate::quality::Quality,
 }
 
 fn agent() -> &'static ureq::Agent {
@@ -73,6 +76,7 @@ fn parse(t: &Value) -> Option<AudiusTrack> {
         url: format!("https://audius.co{}", s(&t["permalink"])),
         plays: t["play_count"].as_u64().unwrap_or(0),
         track_id: None,
+        quality: crate::quality::Quality::lossy("MP3", Some(320.0)),
     })
 }
 
