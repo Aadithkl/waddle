@@ -81,9 +81,10 @@ impl Quality {
         Quality { grade: "unknown".into(), lossless: false, bitrate_kbps: None, label: "quality unknown".into(), low_quality: false }
     }
 
-    /// Ordering key for "best first": lossless above everything, then bitrate.
+    /// Ordering key for "best first": lossless above everything, then known
+    /// lossy streams by bitrate, with unknown quality last.
     pub fn rank(&self) -> (u8, u32) {
-        let tier = if self.lossless { 2 } else if self.grade == "unknown" { 1 } else { 0 };
+        let tier = if self.lossless { 2 } else if self.grade == "unknown" { 0 } else { 1 };
         (tier, self.bitrate_kbps.unwrap_or(0))
     }
 }
@@ -110,14 +111,14 @@ pub fn codec_from_format(format: &str) -> Option<(&'static str, bool)> {
         Some(("AIFF", true))
     } else if f.contains("apple lossless") || f.contains("alac") {
         Some(("ALAC", true))
+    } else if f.contains("aac") || f.contains("m4a") {
+        Some(("AAC", false))
     } else if f.contains("mp3") || f.contains("mpeg") {
         Some(("MP3", false))
     } else if f.contains("ogg") || f.contains("vorbis") {
         Some(("Ogg Vorbis", false))
     } else if f.contains("opus") {
         Some(("Opus", false))
-    } else if f.contains("aac") || f.contains("m4a") {
-        Some(("AAC", false))
     } else {
         None
     }
@@ -183,6 +184,9 @@ mod tests {
         assert!(Quality::lossless("FLAC").rank() > Quality::lossy("MP3", Some(320.0)).rank());
         assert!(Quality::lossy("MP3", Some(320.0)).rank() > Quality::lossy("MP3", Some(192.0)).rank());
         assert!(Quality::lossy("MP3", Some(192.0)).rank() > Quality::lossy("MP3", Some(96.0)).rank());
+        assert!(Quality::lossy("MP3", Some(96.0)).rank() > Quality::unknown().rank());
+        assert_eq!(codec_from_format("MPEG-4 AAC"), Some(("AAC", false)));
+        assert_eq!(codec_from_format("VBR MP3"), Some(("MP3", false)));
     }
 
     #[test]
