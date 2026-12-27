@@ -2106,9 +2106,10 @@ pub struct AudioConfig {
     pub master_out: Option<[usize; 2]>,
     /// 0-based output channels for headphones (L, R); None = no cue output.
     pub cue_out: Option<[usize; 2]>,
-    /// "auto" (default DJ profile: WASAPI exclusive when the endpoint accepts it,
-    /// otherwise the shared mixer), "shared" or "exclusive". Unknown values fall
-    /// back to "auto".
+    /// "auto" (default DJ profile: concurrent-safe shared Windows mixer so other
+    /// apps can play while Waddle is live), "shared", or "exclusive" (solo opt-in
+    /// WASAPI exclusive at the highest supported rate — blocks other apps on the
+    /// endpoint). Unknown values fall back to "auto".
     pub output_mode: Option<String>,
 }
 
@@ -2203,10 +2204,12 @@ impl EngineHandle {
     }
 }
 
-/// Open the configured output: in the default "auto" DJ profile, Windows tries
-/// WASAPI exclusive first (bypasses the Windows mixer/APOs and picks a native
-/// PCM format), then falls back to the shared mixer whenever the endpoint does
-/// not accept exclusive mode (Bluetooth A2DP is always shared-mode only).
+/// Open the configured output. `auto`/`shared` use the concurrent-safe shared
+/// mixer (other apps, videos and loopback capture/BlueCaster keep working while
+/// Waddle is live). Explicit `exclusive` tries WASAPI exclusive at the highest
+/// supported rate first (bypasses the Windows mixer/APOs, holds the device
+/// exclusively so other apps cannot play) and falls back to shared only if it
+/// was not explicitly requested.
 fn open_stream(
     engine: &Arc<Mutex<Engine>>,
     status: &Arc<Mutex<EngineStatus>>,
