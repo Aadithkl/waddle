@@ -6,7 +6,7 @@ Your AI DJ copilot. Describe the set you want ("liquid DnB, start mellow, build 
 
 [Download Waddle for Mac](https://github.com/hackyguru/waddle/releases/latest/download/Waddle-apple-silicon.dmg) (Apple silicon, macOS 13.3 or newer), open it and drag Waddle to Applications. To use the AI DJ, install Claude Code or OpenCode, or configure an OpenAI / OpenAI-compatible endpoint (see **AI providers** below).
 
-### Windows version (this fork, v1.1.3)
+### Windows version (this fork, v1.1.4)
 
 What v1.1 adds on Windows (all changes are `cfg`-guarded so the macOS paths stay as they were):
 
@@ -22,7 +22,7 @@ Build the Windows installer from source:
 
 ```powershell
 pnpm install
-pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.3_x64-setup.exe
+pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.4_x64-setup.exe
 ```
 
 Prerequisites for the full feature set on Windows: the WebView2 runtime (built into Windows 11), [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`) for video export and streaming, [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip install yt-dlp`) for YouTube, one AI (OpenCode, Claude Code, or an OpenAI / OpenAI-compatible key) for the AI DJ, and a free `JAMENDO_CLIENT_ID` for Jamendo (devportal.jamendo.com).
@@ -53,6 +53,13 @@ The chosen path is logged (`Audio output: <device> · exclusive|shared · <rate>
 
 **Bluetooth codecs:** Windows negotiates SBC/AAC with a Bluetooth headset (classic aptX on some adapter/driver combinations); aptX HD, aptX Adaptive and LDAC are not part of the Windows inbox Bluetooth stack, so no application can select them. To use them with capable headphones, install a third-party A2DP driver (e.g. Alternative A2DP Driver) or use a USB Bluetooth transmitter dongle (e.g. FiiO BT11, Creative BT-W5/W6) — Waddle then simply plays to the resulting audio endpoint.
 
+**Bluetooth hi-fi — BlueCaster (`src-tauri/src/bluecaster.rs`, Windows):** Waddle can drive [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster) from **Preferences → Audio → Bluetooth hi-fi (BlueCaster)**. Install BlueCaster 3.x and pair your headphones in it once, then pick the headphones (and `Auto` or a codec) in Waddle and click **Turn on BlueCaster**:
+
+- Waddle switches to shared output on its normal output device, prepares its audio for BlueCaster, and starts `bluecaster-core.exe --cli -d <address> -c <codec> --fallback -m app --app djpenguin.exe`. Waddle keeps playing on its output; BlueCaster captures only Waddle and streams it to Bluetooth with the best codec the headphones support (LDAC, aptX HD, aptX Adaptive, AAC, SBC XQ…). **No UAC prompt is shown on Turn on/off or on exit.**
+- BlueCaster needs its USB Bluetooth adapter on WinUSB. BlueCaster's own setup normally does that; otherwise a one-time **Send adapter to BlueCaster** button does it (one Windows admin prompt). The adapter stays ready between BlueCaster sessions so toggling is instant and prompt-free.
+- **Turn off BlueCaster** kills the CLI process and restores Waddle's previous output device/mode. Closing Waddle while BlueCaster is running stops BlueCaster automatically first (also enforced by a kill-on-close Job Object on crash). Neither action asks for a UAC prompt; Windows' own Bluetooth stays paused on that adapter until you click **Give Bluetooth back to Windows** (one explicit admin prompt, only when you want Windows Bluetooth again).
+- Concurrent clicks are serialized, failures roll Waddle's audio back, an external BlueCaster core is asked to quit first, and if BlueCaster exits unexpectedly the UI shows the error plus the adapter buttons.
+
 ## AI providers
 
 On first setup the welcome tour asks you to pick one of these (or skip — **No AI**, manual DJing only). Afterwards, pick the AI under **Preferences → AI → AI provider**:
@@ -79,7 +86,7 @@ Prerequisites: Rust (stable), Node 20+ and pnpm. To use the AI DJ, install one o
 pnpm install
 pnpm tauri dev      # development
 pnpm tauri build    # .app / .dmg in src-tauri/target/release/bundle (macOS)
-                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.1.3_x64-setup.exe
+                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.1.4_x64-setup.exe
 ```
 
 1. Click **+ Add music folder**. Each track is analyzed locally for BPM, beat grid, downbeats, key (Camelot), energy and phrase sections.

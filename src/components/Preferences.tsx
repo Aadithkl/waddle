@@ -6,12 +6,26 @@ import { ACCENTS, useAppearance } from "../lib/appearance";
 import { useLayout, ZOOMS } from "../lib/layout";
 import { useWelcome } from "./Welcome";
 import { Icon, pressable, type IconName } from "./ui";
-import { api, ControllerStatus, DeviceInfo, importFolderDialog, importMusic, MidiAction, nSongs, Settings, stemPart, toast, useStore } from "../lib/api";
+import { api, BluecasterDevice, BluecasterStatus, BluecasterUpdate, ControllerStatus, DeviceInfo, importFolderDialog, importMusic, MidiAction, nSongs, Settings, stemPart, toast, useStore } from "../lib/api";
 
 type Tab = "audio" | "controller" | "mixing" | "library" | "ai" | "look" | "about";
 
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048];
 const STYLES = ["bass_swap", "blend", "filter_sweep", "echo_out", "cut"];
+const BC_CODECS: [string, string][] = [
+  ["auto", "Auto — best supported"],
+  ["ldac", "LDAC"],
+  ["aptxhd", "aptX HD"],
+  ["aptxad", "aptX Adaptive"],
+  ["aptx", "aptX"],
+  ["aptxll", "aptX Low Latency"],
+  ["aac", "AAC"],
+  ["sbcxq", "SBC XQ"],
+  ["sbc", "SBC"],
+  ["lhdcv5", "LHDC V5"],
+  ["opus", "Opus"],
+  ["ssc", "SSC"],
+];
 
 const LEARNABLE: [MidiAction, string, boolean][] = [
   // action, label, per-deck
@@ -126,6 +140,9 @@ export function Preferences() {
       .finally(() => setFetchingModels(false));
   };
   const [busy, setBusy] = useState(false);
+  const [bcStatus, setBcStatus] = useState<BluecasterStatus | null>(null);
+  const [bcDevices, setBcDevices] = useState<BluecasterDevice[]>([]);
+  const [bcBusy, setBcBusy] = useState(false);
   const [folders, setFolders] = useState<string[]>([]);
   const loadFolders = () => api.getFolders().then((f) => setFolders(Array.isArray(f) ? f : [])).catch(() => {});
   useEffect(() => {
@@ -170,6 +187,19 @@ export function Preferences() {
     tick();
     const i = setInterval(tick, 300);
     return () => clearInterval(i);
+  }, [show, tab]);
+
+  useEffect(() => {
+    if (!show || tab !== "audio" || !/Windows/i.test(navigator.userAgent)) return;
+    let alive = true;
+    const tick = () => api.bluecasterStatus().then((s) => alive && setBcStatus(s)).catch(() => {});
+    tick();
+    api.bluecasterDevices().then((ds) => alive && setBcDevices(Array.isArray(ds) ? ds : [])).catch(() => {});
+    const i = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(i);
+    };
   }, [show, tab]);
 
   if (!show || !draft) return null;
@@ -233,6 +263,88 @@ export function Preferences() {
     }
   };
   const modeBadge = engine?.output_mode === "exclusive" ? "EXCL" : engine?.output_mode === "shared" ? "SHARED" : null;
+
+  const bc = draft.bluecaster ?? { device_address: null, device_name: null, codec: "auto" };
+  const bcSaved = bc.device_address && !bcDevices.some((d) => d.address === bc.device_address) ? bc.device_address : null;
+  const refreshBluecaster = async (u: BluecasterUpdate) => {
+    setBcStatus(u.status);
+    setDraft((d) =>
+      d
+        ? {
+            ...d,
+            audio: { ...d.audio, device: u.audio.device, output_mode: u.audio.output_mode },
+            bluecaster: u.bluecaster,
+          }
+        : d,
+    );
+    api.listAudioDevices().then(setDevices).catch(() => {});
+    api.bluecasterDevices().then((ds) => setBcDevices(Array.isArray(ds) ? ds : [])).catch(() => {});
+  };
+  const selectBluecasterDevice = (address: string) => {
+    const dev = bcDevices.find((d) => d.address === address);
+    set((d) => {
+      if (!d.bluecaster) d.bluecaster = { device_address: null, device_name: null, codec: "auto" };
+      d.bluecaster.device_address = address || null;
+      d.bluecaster.device_name = dev?.name ?? null;
+    });
+  };
+  const toggleBluecaster = async () => {
+    if (bcBusy) return;
+    setBcBusy(true);
+    try {
+      if (bcStatus?.streaming) {
+        const u = await api.bluecasterStop();
+        await refreshBluecaster(u);
+        toast(u.status.message ? `BlueCaster off. ${u.status.message}` : "BlueCaster off — adapter ready (Windows Bluetooth paused)");
+      } else {
+        const sel = draft.bluecaster ?? bc;
+        if (!sel.device_address) {
+          toast("Pick a Bluetooth headphone first (pair it in BlueCaster once).");
+          return;
+        }
+        const u = await api.bluecasterStart(sel.device_address, sel.device_name ?? "", sel.codec || "auto");
+        await refreshBluecaster(u);
+        toast(u.status.streaming ? `BlueCaster on — ${u.status.codec_detail ?? "connecting to Bluetooth…"}` : u.status.message ?? "BlueCaster starting…");
+      }
+    } catch (e) {
+      toast(`BlueCaster: ${e}`);
+      setBcStatus((s) => (s ? { ...s, message: String(e) } : s));
+      api.bluecasterStatus().then((s) => setBcStatus((cur) => (cur?.message && !s.message ? cur : s))).catch(() => {});
+      api
+        .getSettings()
+        .then((s) => setDraft((d) => (d ? { ...d, audio: s.audio, bluecaster: s.bluecaster } : d)))
+        .catch(() => {});
+      api.listAudioDevices().then(setDevices).catch(() => {});
+    } finally {
+      setBcBusy(false);
+    }
+  };
+  const giveBluetoothBack = async () => {
+    setBcBusy(true);
+    try {
+      const u = await api.bluecasterRestore();
+      await refreshBluecaster(u);
+      toast("Bluetooth returned to Windows");
+    } catch (e) {
+      toast(`Bluetooth: ${e}`);
+      api.bluecasterStatus().then(setBcStatus).catch(() => {});
+    } finally {
+      setBcBusy(false);
+    }
+  };
+  const prepareBluecaster = async () => {
+    setBcBusy(true);
+    try {
+      const u = await api.bluecasterPrepare();
+      await refreshBluecaster(u);
+      toast("Bluetooth adapter ready for BlueCaster");
+    } catch (e) {
+      toast(`BlueCaster adapter: ${e}`);
+      api.bluecasterStatus().then(setBcStatus).catch(() => {});
+    } finally {
+      setBcBusy(false);
+    }
+  };
 
   return (
     <div className="modal-bg" onClick={() => setShow(false)}>
@@ -327,6 +439,94 @@ export function Preferences() {
                     <option value="exclusive">Exclusive — solo hi-fi, blocks other apps</option>
                   </select>
                 </Row>
+              )}
+              {isWindows && (
+                <>
+                  <h3>Bluetooth hi-fi (BlueCaster)</h3>
+                  {!bcStatus ? (
+                    <div className="pref-hint">Checking BlueCaster…</div>
+                  ) : !bcStatus.installed ? (
+                    <div className="pref-hint">
+                      BlueCaster isn't installed. Install BlueCaster 3.x and run its setup once (it pairs your headphones and prepares the USB Bluetooth adapter).
+                    </div>
+                  ) : (
+                    <>
+                      <Row label="Headphones" hint="Paired in BlueCaster. Add new headphones in BlueCaster once and they show up here.">
+                        <select value={bc.device_address ?? ""} disabled={bcStatus.streaming || bcBusy} onChange={(e) => selectBluecasterDevice(e.target.value)}>
+                          <option value="">Select a device…</option>
+                          {bcSaved && (
+                            <option value={bcSaved}>
+                              {bc.device_name ?? bcSaved}
+                              {bc.device_name ? "" : " (saved)"}
+                            </option>
+                          )}
+                          {bcDevices.map((d) => (
+                            <option key={d.address} value={d.address}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </select>
+                      </Row>
+                      <Row label="Codec" hint="Auto picks the best codec your headphones support (LDAC, aptX HD, aptX Adaptive, AAC, SBC XQ…).">
+                        <select
+                          value={bc.codec || "auto"}
+                          disabled={bcStatus.streaming || bcBusy}
+                          onChange={(e) =>
+                            set((d) => {
+                              if (!d.bluecaster) d.bluecaster = { device_address: null, device_name: null, codec: "auto" };
+                              d.bluecaster.codec = e.target.value;
+                            })
+                          }
+                        >
+                          {BC_CODECS.map(([v, l]) => (
+                            <option key={v} value={v}>
+                              {l}
+                            </option>
+                          ))}
+                        </select>
+                      </Row>
+                      <Row
+                        label="Bluetooth streaming"
+                        hint="Shared mode only: Waddle keeps playing on its normal output and BlueCaster mirrors Waddle's audio to Bluetooth. Turn on/off and closing Waddle never ask for a Windows prompt; BlueCaster closes automatically."
+                      >
+                        <button
+                          type="button"
+                          className={`btn small ${bcStatus.streaming ? "" : "primary"}`}
+                          disabled={bcBusy || (!bcStatus.streaming && (!bc.device_address || !bcStatus.adapter_ready))}
+                          onClick={() => void toggleBluecaster()}
+                        >
+                          {bcBusy ? "Working…" : bcStatus.streaming ? "Turn off BlueCaster" : "Turn on BlueCaster"}
+                        </button>
+                      </Row>
+                      {!bcStatus.adapter_ready && !bcStatus.streaming && (
+                        <Row label="Bluetooth adapter" hint="The adapter is on Windows' driver. Send it to BlueCaster once (Windows asks for admin permission); after that Turn on/off and closing Waddle need no prompts.">
+                          <button type="button" className="btn small" disabled={bcBusy} onClick={() => void prepareBluecaster()}>
+                            Send adapter to BlueCaster
+                          </button>
+                        </Row>
+                      )}
+                      {bcStatus.adapter_ready && !bcStatus.streaming && (
+                        <Row label="Windows Bluetooth" hint="BlueCaster keeps the adapter ready for quick starts (Windows Bluetooth stays paused). Giving it back to Windows asks for admin permission once.">
+                          <button type="button" className="btn small" disabled={bcBusy} onClick={() => void giveBluetoothBack()}>
+                            Give Bluetooth back to Windows
+                          </button>
+                        </Row>
+                      )}
+                      <div className="pref-status">
+                        {bcStatus.streaming ? (
+                          <>
+                            <span className="out-badge shared">BLUETOOTH</span> {bcStatus.device_name ?? "BlueCaster"} · {bcStatus.codec_detail ?? "connecting…"}
+                          </>
+                        ) : bcStatus.adapter_ready ? (
+                          "BlueCaster is off - adapter ready (Windows Bluetooth paused)"
+                        ) : (
+                          "BlueCaster is off — Windows Bluetooth is active"
+                        )}
+                      </div>
+                      {bcStatus.message && <div className="pref-error">{bcStatus.message}</div>}
+                    </>
+                  )}
+                </>
               )}
               <h3>Output routing</h3>
               <Row label="Master out">

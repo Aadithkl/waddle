@@ -140,7 +140,30 @@ export type Settings = {
     openai: { api_key: string; model: string; base_url: string };
     openai_compatible: { api_key: string; model: string; base_url: string };
   };
+  bluecaster: BluecasterSettings;
 };
+
+export type BluecasterSettings = {
+  device_address: string | null;
+  device_name: string | null;
+  /** BlueCaster `-c` value: "auto" (best supported) or ldac/aptxhd/... */
+  codec: string;
+};
+
+export type BluecasterDevice = { address: string; name: string };
+
+export type BluecasterStatus = {
+  installed: boolean;
+  adapter_ready: boolean;
+  streaming: boolean;
+  device_address: string | null;
+  device_name: string | null;
+  codec: string | null;
+  codec_detail: string | null;
+  message: string | null;
+};
+
+export type BluecasterUpdate = { status: BluecasterStatus; audio: AudioConfig; bluecaster: BluecasterSettings };
 
 export type DeviceInfo = {
   name: string;
@@ -463,6 +486,12 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<AudioInfo | null>("save_settings", { settings }),
   listAudioDevices: () => invoke<DeviceInfo[]>("list_audio_devices"),
+  bluecasterStatus: () => invoke<BluecasterStatus>("bluecaster_status"),
+  bluecasterDevices: () => invoke<BluecasterDevice[]>("bluecaster_devices"),
+  bluecasterStart: (deviceAddress: string, deviceName: string, codec: string) => invoke<BluecasterUpdate>("bluecaster_start", { deviceAddress, deviceName, codec }),
+  bluecasterStop: () => invoke<BluecasterUpdate>("bluecaster_stop"),
+  bluecasterRestore: () => invoke<BluecasterUpdate>("bluecaster_restore"),
+  bluecasterPrepare: () => invoke<BluecasterUpdate>("bluecaster_prepare"),
   reanalyzeAll: () => invoke<number>("reanalyze_all"),
   trackProblem: (id: number) => invoke<string | null>("track_problem", { id }),
   retryTrack: (id: number) => invoke<void>("retry_track", { id }),

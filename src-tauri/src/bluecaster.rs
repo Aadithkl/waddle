@@ -1,0 +1,1064 @@
+//! BlueCaster integration (Windows): one-click hi-fi Bluetooth streaming from
+//! Waddle's settings.
+//!
+//! Waddle keeps playing on its normal output; BlueCaster captures only Waddle's
+//! audio (`-m app --app <waddle exe>`) and streams it to paired Bluetooth
+//! headphones with the best codec they support (LDAC, aptX HD, ...).
+//!
+//! BlueCaster owns the USB Bluetooth adapter through WinUSB. Turning BlueCaster
+//! on/off (or closing Waddle) only starts/kills Waddle's managed CLI child — no
+//! UAC prompt, and the adapter stays ready for the next start. The adapter is
+//! handed to BlueCaster by BlueCaster's own setup, or by the explicit "Send
+//! adapter to BlueCaster" button (one UAC prompt); "Give Bluetooth back to
+//! Windows" returns it with one UAC prompt. The child is tied to Waddle with a
+//! kill-on-close Job Object so a crash cannot leave it streaming.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::core::Core;
+use crate::engine::AudioConfig;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Codecs BlueCaster 3.x understands for `-c`. Auto picks the best one the
+/// headphones offer; `--fallback` keeps a requested codec from hard-failing.
+pub const CODECS: &[&str] = &["auto", "ldac", "aptxhd", "aptxad", "aptx", "aptxll", "aac", "sbcxq", "sbc", "lhdcv5", "opus", "ssc", "faststream"];
+const LOG_LIMIT: usize = 160;
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct BluecasterDevice {
+    pub address: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct BluecasterStatus {
+    pub installed: bool,
+    pub adapter_ready: bool,
+    pub streaming: bool,
+    pub device_address: Option<String>,
+    pub device_name: Option<String>,
+    pub codec: Option<String>,
+    /// e.g. "AAC | Bitrate: 247 kbps | Sample rate: 48000 Hz | Channels: 2"
+    pub codec_detail: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct BluecasterUpdate {
+    pub status: BluecasterStatus,
+    pub audio: AudioConfig,
+    pub bluecaster: crate::settings::BluecasterSettings,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AudioSnapshot {
+    device: Option<String>,
+    output_mode: Option<String>,
+}
+
+struct Running {
+    address: String,
+    name: String,
+    codec: String,
+    log: Arc<Mutex<VecDeque<String>>>,
+}
+
+#[cfg(windows)]
+struct JobGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<JobGuard>,
+    running: Option<Running>,
+    prev_audio: Option<AudioSnapshot>,
+    last_message: Option<String>,
+}
+
+pub struct Bluecaster {
+    inner: Mutex<Inner>,
+    /// Serializes enable/disable/restore so two clicks can't race the adapter.
+    op: Mutex<()>,
+    adapter_cache: Mutex<Option<(Instant, bool)>>,
+}
+
+impl Default for Bluecaster {
+    fn default() -> Self {
+        Self { inner: Mutex::new(Inner::default()), op: Mutex::new(()), adapter_cache: Mutex::new(None) }
+    }
+}
+
+// ---------------------------------------------------------------- pure helpers
+
+/// Accept `AA:BB:CC:DD:EE:FF` (or dash/plain forms) and return the canonical
+/// colon-separated uppercase address.
+pub fn normalize_address(s: &str) -> Option<String> {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_uppercase()).collect();
+    if hex.len() != 12 {
+        return None;
+    }
+    Some(hex.as_bytes().chunks(2).map(|c| std::str::from_utf8(c).unwrap_or("??")).collect::<Vec<_>>().join(":"))
+}
+
+pub fn normalize_codec(s: &str) -> String {
+    let c = s.trim().to_ascii_lowercase();
+    if CODECS.contains(&c.as_str()) {
+        c
+    } else {
+        "auto".into()
+    }
+}
+
+/// Arguments for `bluecaster-core.exe --cli`: stream to `address`, auto-fall
+/// back to the best supported codec, and capture only Waddle's process.
+pub fn build_args(address: &str, device_name: &str, codec: &str, app_exe: &str) -> Vec<String> {
+    let mut a = vec!["--cli".into(), "-d".into(), address.to_string()];
+    let name = device_name.trim();
+    if !name.is_empty() {
+        a.push("--device-name".into());
+        a.push(name.to_string());
+    }
+    a.extend(["-c".into(), normalize_codec(codec), "--fallback".into(), "-m".into(), "app".into(), "--app".into(), app_exe.to_string()]);
+    a
+}
+
+pub fn parse_devices_txt(text: &str) -> Vec<BluecasterDevice> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (addr, name) = match line.split_once('|') {
+            Some((a, n)) => (a, n.trim()),
+            None => continue,
+        };
+        let Some(address) = normalize_address(addr) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.push(BluecasterDevice { address, name: name.to_string() });
+    }
+    out
+}
+
+pub fn parse_profiles(json: &str) -> Vec<BluecasterDevice> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return out };
+    let Some(profiles) = v.get("profiles").and_then(|p| p.as_array()) else { return out };
+    for p in profiles {
+        let Some(address) = p.get("device_address").and_then(|a| a.as_str()).and_then(normalize_address) else { continue };
+        let name = p.get("device_name").and_then(|n| n.as_str()).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(BluecasterDevice { address, name: name.to_string() });
+    }
+    out
+}
+
+fn merge_devices(mut out: Vec<BluecasterDevice>, more: Vec<BluecasterDevice>) -> Vec<BluecasterDevice> {
+    for d in more {
+        if !out.iter().any(|x| x.address == d.address) {
+            out.push(d);
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.address.cmp(&b.address)));
+    out
+}
+
+/// Codec details from BlueCaster's CLI stdout, e.g. "AAC | Bitrate: 247 kbps ...".
+pub fn codec_detail(log: &VecDeque<String>) -> Option<String> {
+    log.iter().rev().find_map(|l| l.strip_prefix("Codec: ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+fn summarize_log(log: &VecDeque<String>) -> String {
+    let lines: Vec<String> = log.iter().rev().filter(|l| !l.trim().is_empty()).take(4).map(|l| l.trim().to_string()).collect();
+    let mut s = lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    if s.chars().count() > 320 {
+        let tail: String = s.chars().rev().take(320).collect::<Vec<_>>().into_iter().rev().collect();
+        s = format!("…{tail}");
+    }
+    s
+}
+
+// ---------------------------------------------------------------- local files
+
+fn local_bluecaster_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("BlueCaster"))
+}
+
+fn roaming_bluecaster_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from).map(|p| p.join("BlueCaster"))
+}
+
+fn core_exe_path() -> Option<PathBuf> {
+    local_bluecaster_dir().map(|d| d.join("bluecaster-core.exe")).filter(|p| p.is_file())
+}
+
+fn driver_exe_path() -> Option<PathBuf> {
+    local_bluecaster_dir().map(|d| d.join("bluecaster-driver.exe")).filter(|p| p.is_file())
+}
+
+pub fn list_devices() -> Vec<BluecasterDevice> {
+    let Some(root) = roaming_bluecaster_dir() else { return Vec::new() };
+    list_devices_in(&root)
+}
+
+fn list_devices_in(root: &Path) -> Vec<BluecasterDevice> {
+    let mut out = std::fs::read_to_string(root.join("devices").join("devices.txt")).map(|t| parse_devices_txt(&t)).unwrap_or_default();
+    if let Ok(p) = std::fs::read_to_string(root.join("profiles.json")) {
+        out = merge_devices(out, parse_profiles(&p));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    out.retain(|d| {
+        if seen.contains(&d.address) {
+            false
+        } else {
+            seen.push(d.address.clone());
+            true
+        }
+    });
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.address.cmp(&b.address)));
+    out
+}
+
+fn parse_instance_from_json(v: &Value) -> Option<String> {
+    if let Some(id) = v.get("instance_id").and_then(|x| x.as_str()) {
+        if !id.trim().is_empty() {
+            return Some(id.to_string());
+        }
+    }
+    if let Some(adapters) = v.get("adapters").and_then(|a| a.as_array()) {
+        for a in adapters {
+            let looks_bt = a.get("looks_like_bluetooth").and_then(|b| b.as_bool()).unwrap_or(false);
+            let interface = a.get("bluetooth_interface").and_then(|b| b.as_str()).unwrap_or("");
+            if looks_bt || !interface.is_empty() {
+                if let Some(id) = a.get("instance_id").and_then(|x| x.as_str()) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Adapter instance id from BlueCaster's driver record or adapter capabilities.
+fn known_adapter_instance(root: &Path) -> Option<String> {
+    let dir = root.join("adapters").join("driver");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(id) = parse_instance_from_json(&v) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join("adapters").join("adapter_caps.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(obj) = v.as_object() {
+                for key in obj.keys() {
+                    if key.starts_with("USB\\") || key.starts_with("USB/") {
+                        return Some(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_driver(driver: &Path, args: &[&str]) -> Result<Value, String> {
+    let mut cmd = Command::new(driver);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().map_err(|e| format!("Couldn't run BlueCaster driver: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail = err.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+        if tail.is_empty() {
+            "BlueCaster driver returned an unexpected response".into()
+        } else {
+            tail
+        }
+    })
+}
+
+/// Current driver kind of the adapter ("winusb", "bluetooth", ...), if known.
+fn driver_state_kind(driver: &Path, instance: &str) -> Option<String> {
+    let v = run_driver(driver, &["state", instance]).ok()?;
+    v.pointer("/state/kind").and_then(|k| k.as_str()).map(|s| s.to_string())
+}
+
+fn detect_adapter_ready() -> bool {
+    let Some(root) = roaming_bluecaster_dir() else { return false };
+    let Some(driver) = driver_exe_path() else { return false };
+    let Some(instance) = known_adapter_instance(&root) else { return false };
+    driver_state_kind(&driver, &instance).as_deref() == Some("winusb")
+}
+
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn win_arg(s: &str) -> String {
+    if s.is_empty() {
+        "\"\"".into()
+    } else if s.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Run `bluecaster-driver.exe` with administrator rights (one Windows UAC
+/// prompt). Only used by the explicit adapter buttons, never by the
+/// on/off toggle. The driver writes its JSON report to a temp file (`--out`).
+#[cfg(windows)]
+fn run_driver_elevated(driver: &Path, args: &[&str]) -> Result<Value, String> {
+    let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let dir = std::env::temp_dir();
+    let out_path = dir.join(format!("waddle-bc-driver-{stamp}.json"));
+    let script_path = dir.join(format!("waddle-bc-driver-{stamp}.ps1"));
+    let mut full: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    full.push("--out".into());
+    full.push(out_path.to_string_lossy().into_owned());
+    let arg_line = full.iter().map(|a| win_arg(a)).collect::<Vec<_>>().join(" ");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\ntry {{\n  $p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden\n  exit $p.ExitCode\n}} catch {{ Write-Error $_.Exception.Message; exit 1 }}\n",
+        ps_single_quote(&driver.to_string_lossy()),
+        ps_single_quote(&arg_line)
+    );
+    std::fs::write(&script_path, script).map_err(|e| format!("Couldn't prepare the BlueCaster driver prompt: {e}"))?;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&script_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't ask Windows for permission: {e}"))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if started.elapsed() > Duration::from_secs(75) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(_) => break None,
+        }
+    };
+    let stderr = {
+        let mut s = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            s = String::from_utf8_lossy(&buf).into_owned();
+        }
+        s
+    };
+    let result = std::fs::read_to_string(&out_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let _ = std::fs::remove_file(&script_path);
+    let _ = std::fs::remove_file(&out_path);
+    match status {
+        None => Err("Timed out waiting for Windows permission to change the Bluetooth adapter".into()),
+        Some(st) => match result {
+            Some(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => Ok(v),
+            Some(v) => {
+                let msg = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("BlueCaster driver reported an error");
+                Err(msg.to_string())
+            }
+            None => {
+                let tail = stderr.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+                if st.code() == Some(1) && tail.is_empty() {
+                    Err("Windows permission was cancelled".into())
+                } else if tail.is_empty() {
+                    Err(format!("BlueCaster driver exited with {}", st))
+                } else {
+                    Err(tail)
+                }
+            }
+        },
+    }
+}
+
+/// BlueCaster stores an adapter assign report in `adapters/driver/` (the
+/// restore command later reads that folder). Waddle's UAC path calls the
+/// driver directly, so it writes the same record after a successful assign.
+pub fn driver_record_filename(instance: &str) -> String {
+    let mut s: String = instance.chars().map(|c| if matches!(c, '\\' | '/' | '&') { '_' } else { c }).collect();
+    if !s.to_ascii_lowercase().ends_with(".json") {
+        s.push_str(".json");
+    }
+    s
+}
+
+fn save_driver_record(instance: &str, res: &Value) {
+    let Some(root) = roaming_bluecaster_dir() else { return };
+    let dir = root.join("adapters").join("driver");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(res) {
+        let _ = std::fs::write(dir.join(driver_record_filename(instance)), text);
+    }
+}
+
+fn find_adapter_instance(driver: &Path) -> Result<String, String> {
+    let v = run_driver(driver, &["list", "--all"])?;
+    parse_instance_from_json(&v).ok_or_else(|| "No supported USB Bluetooth adapter found. Plug in a USB Bluetooth adapter and run BlueCaster setup once.".into())
+}
+
+/// Explicit "Send adapter to BlueCaster" action (one UAC prompt).
+fn assign_adapter_to_bluecaster(core: &Core) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        core.bluecaster.invalidate();
+        if core.bluecaster.adapter_ready() {
+            return Ok(());
+        }
+        let driver = driver_exe_path().ok_or("BlueCaster isn't installed (run the BlueCaster setup once).")?;
+        let instance = find_adapter_instance(&driver)?;
+        let res = run_driver_elevated(&driver, &["assign", &instance])?;
+        save_driver_record(&instance, &res);
+        core.bluecaster.invalidate();
+        if core.bluecaster.adapter_ready() {
+            Ok(())
+        } else {
+            Err("Windows accepted the adapter change but BlueCaster still can't reach the adapter. Replug it or restart Windows, then try again.".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = core;
+        Err("BlueCaster is only available on Windows".into())
+    }
+}
+
+/// Explicit "Give Bluetooth back to Windows" action (one UAC prompt).
+fn restore_adapter_to_windows(core: &Core) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        core.bluecaster.invalidate();
+        if !core.bluecaster.adapter_ready() {
+            return Ok(());
+        }
+        let driver = driver_exe_path().ok_or("BlueCaster isn't installed")?;
+        let root = roaming_bluecaster_dir().ok_or("BlueCaster's settings folder wasn't found")?;
+        let records = root.join("adapters").join("driver");
+        let records_s = records.to_string_lossy().into_owned();
+        let res = run_driver_elevated(&driver, &["restore", "--records", &records_s]);
+        core.bluecaster.invalidate();
+        match res {
+            Ok(_) => {
+                // Windows re-enumerates the Bluetooth radio asynchronously.
+                for _ in 0..25 {
+                    core.bluecaster.invalidate();
+                    if !core.bluecaster.adapter_ready() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err("Windows accepted the restore, but the adapter still reports BlueCaster's driver. Replug it or restart Windows.".into())
+            }
+            Err(e) => Err(format!("Couldn't give Bluetooth back to Windows: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = core;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- adapter status
+
+impl Bluecaster {
+    fn invalidate(&self) {
+        *self.adapter_cache.lock() = None;
+    }
+
+    pub fn set_message(&self, msg: impl Into<String>) {
+        self.inner.lock().last_message = Some(msg.into());
+    }
+
+    fn adapter_ready(&self) -> bool {
+        let now = Instant::now();
+        if let Some((t, v)) = *self.adapter_cache.lock() {
+            if now.duration_since(t) < Duration::from_secs(3) {
+                return v;
+            }
+        }
+        let v = detect_adapter_ready();
+        *self.adapter_cache.lock() = Some((now, v));
+        v
+    }
+
+    /// Status snapshot; also notices when the streaming process exited on its own.
+    pub fn status(&self) -> BluecasterStatus {
+        let installed = core_exe_path().is_some();
+        let adapter_ready = self.adapter_ready();
+        let mut inner = self.inner.lock();
+        let mut streaming = false;
+        let mut codec_info = None;
+        let mut device_address = None;
+        let mut device_name = None;
+        let mut codec = None;
+        let mut message = inner.last_message.clone();
+        let mut child_exited = false;
+        if let Some(child) = inner.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => child_exited = true,
+                Ok(None) => streaming = true,
+                Err(_) => streaming = true,
+            }
+        }
+        if child_exited {
+            let detail = inner.running.as_ref().map(|r| summarize_log(&r.log.lock())).unwrap_or_default();
+            inner.child = None;
+            #[cfg(windows)]
+            {
+                inner.job = None;
+            }
+            inner.running = None;
+            message = Some(format!("BlueCaster stopped unexpectedly. {detail}").trim().to_string());
+            inner.last_message = message.clone();
+            streaming = false;
+        } else if streaming {
+            if let Some(r) = inner.running.as_ref() {
+                device_address = Some(r.address.clone());
+                device_name = Some(r.name.clone());
+                codec = Some(r.codec.clone());
+                codec_info = codec_detail(&r.log.lock());
+            }
+            message = None;
+        }
+        BluecasterStatus { installed, adapter_ready, streaming, device_address, device_name, codec, codec_detail: codec_info, message }
+    }
+
+    fn stop_child_locked(inner: &mut Inner) {
+        if let Some(mut child) = inner.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        #[cfg(windows)]
+        {
+            inner.job = None;
+        }
+        inner.running = None;
+    }
+}
+
+// ---------------------------------------------------------------- operations
+
+/// Exit cleanup: close BlueCaster first (no UAC prompt) and persist Waddle's
+/// original output device/mode so the next launch starts from the user's
+/// settings. Uses a bounded try_lock so a hanging UAC adapter dialog can't
+/// stall Waddle's exit.
+pub fn shutdown_for_exit(core: &Core) {
+    let guard = core.bluecaster.op.try_lock();
+    let snapshot = {
+        let mut inner = core.bluecaster.inner.lock();
+        Bluecaster::stop_child_locked(&mut inner);
+        inner.prev_audio.take()
+    };
+    if guard.is_none() {
+        return;
+    }
+    if let Some(snap) = snapshot {
+        let mut audio = core.settings.lock().audio.clone();
+        audio.device = snap.device;
+        audio.output_mode = snap.output_mode;
+        core.settings.lock().audio = audio;
+        let _ = core.save_settings();
+    }
+}
+
+fn save_audio_snapshot(core: &Core) -> AudioSnapshot {
+    let a = core.settings.lock().audio.clone();
+    AudioSnapshot { device: a.device.clone(), output_mode: a.output_mode.clone() }
+}
+
+fn apply_audio(core: &Core, cfg: AudioConfig) -> Result<(), String> {
+    let changed = serde_json::to_value(&core.settings.lock().audio).ok() != serde_json::to_value(&cfg).ok();
+    if changed {
+        core.engine.reconfigure(cfg.clone())?;
+    }
+    core.settings.lock().audio = cfg;
+    Ok(())
+}
+
+fn make_update(core: &Core) -> BluecasterUpdate {
+    let (audio, bluecaster) = {
+        let s = core.settings.lock();
+        (s.audio.clone(), s.bluecaster.clone())
+    };
+    BluecasterUpdate { status: core.bluecaster.status(), audio, bluecaster }
+}
+
+fn current_app_exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "djpenguin.exe".into())
+}
+
+#[cfg(windows)]
+fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, log: Arc<Mutex<VecDeque<String>>>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(reader).lines().map_while(Result::ok) {
+            let line = line.trim_end().to_string();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut l = log.lock();
+            if l.len() >= LOG_LIMIT {
+                l.pop_front();
+            }
+            l.push_back(line);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn assign_job(child: &Child) -> Option<JobGuard> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+    unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32).is_err() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let process = match OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, child.id()) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = CloseHandle(job);
+                return None;
+            }
+        };
+        let res = AssignProcessToJobObject(job, process);
+        let _ = CloseHandle(process);
+        if res.is_err() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(JobGuard(HANDLE(job.0)))
+    }
+}
+
+fn quit_external_core(core_exe: &Path) {
+    let mut cmd = Command::new(core_exe);
+    cmd.arg("--quit").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(mut child) = cmd.spawn() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+/// One-click enable: start BlueCaster's CLI capturing only Waddle's audio.
+/// No UAC prompt: the adapter must already be on BlueCaster's driver (from
+/// BlueCaster's setup or the explicit Send adapter button).
+pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) -> Result<BluecasterUpdate, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (core, device_address, device_name, codec);
+        return Err("BlueCaster is only available on Windows".into());
+    }
+    #[cfg(windows)]
+    {
+        let address = normalize_address(device_address).ok_or_else(|| "Pick a paired Bluetooth headphone first (pair it in BlueCaster if the list is empty).".to_string())?;
+        let name = device_name.trim().to_string();
+        let codec = normalize_codec(codec);
+        let core_exe = core_exe_path().ok_or_else(|| "BlueCaster isn't installed. Install BlueCaster 3.x and run its setup once.".to_string())?;
+
+        let _g = core.bluecaster.op.lock();
+        core.bluecaster.inner.lock().last_message = None;
+
+        // Already streaming? Make enable idempotent and just return current state.
+        {
+            let status = core.bluecaster.status();
+            if status.streaming {
+                return Ok(make_update(core));
+            }
+        }
+
+        // 1) Adapter must already belong to BlueCaster; never ask for UAC here.
+        core.bluecaster.invalidate();
+        if !core.bluecaster.adapter_ready() {
+            let msg = "The Bluetooth adapter is on Windows' driver, not BlueCaster's. Click \"Send adapter to BlueCaster\" once (Windows asks for admin permission) or run BlueCaster's setup, then turn on BlueCaster again.".to_string();
+            core.bluecaster.inner.lock().last_message = Some(msg.clone());
+            return Err(msg);
+        }
+
+        // 2) Quit any resident/external BlueCaster so only our managed CLI owns the adapter.
+        quit_external_core(&core_exe);
+
+        // 3) Remember Waddle's output settings (keep an original pending one from
+        //    an earlier session that hasn't been restored yet) and switch to
+        //    shared output on a device that still exists while Windows'
+        //    Bluetooth endpoint is gone.
+        let snapshot = core.bluecaster.inner.lock().prev_audio.clone().unwrap_or_else(|| save_audio_snapshot(core));
+        let old_audio = core.settings.lock().audio.clone();
+        let available = crate::engine::list_devices();
+        let mut new_audio = old_audio.clone();
+        let target_lower = name.to_lowercase();
+        let device_is_gone = old_audio.device.as_deref().is_some_and(|d| !available.iter().any(|x| x.name == d));
+        let device_is_target = !target_lower.is_empty() && old_audio.device.as_deref().is_some_and(|d| d.to_lowercase().contains(&target_lower));
+        if device_is_gone || device_is_target {
+            new_audio.device = None;
+        }
+        new_audio.output_mode = Some("auto".into()); // shared Windows mixer (capturable)
+        if let Err(e) = apply_audio(core, new_audio.clone()) {
+            return Err(format!("Couldn't switch Waddle to shared output for BlueCaster: {e}"));
+        }
+        let prefs = crate::settings::BluecasterSettings { device_address: Some(address.clone()), device_name: (!name.is_empty()).then(|| name.clone()), codec: codec.clone() };
+        core.settings.lock().bluecaster = prefs;
+        if let Err(e) = core.save_settings() {
+            let _ = apply_audio(core, old_audio.clone());
+            return Err(format!("Couldn't save Waddle settings: {e}"));
+        }
+
+        // 4) Start `bluecaster-core.exe --cli` capturing only Waddle.
+        let args = build_args(&address, &name, &codec, &current_app_exe());
+        let mut cmd = Command::new(&core_exe);
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = apply_audio(core, old_audio);
+                let _ = core.save_settings();
+                return Err(format!("Couldn't start BlueCaster: {e}"));
+            }
+        };
+        let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(out) = child.stdout.take() {
+            spawn_reader(out, log.clone());
+        }
+        if let Some(errr) = child.stderr.take() {
+            spawn_reader(errr, log.clone());
+        }
+        let job = assign_job(&child);
+
+        // Give the CLI a moment to fail fast (bad device, adapter missing, etc.).
+        let started = Instant::now();
+        let mut early_exit = None;
+        while started.elapsed() < Duration::from_millis(1600) {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    early_exit = Some(st);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+                Err(_) => break,
+            }
+        }
+        if let Some(st) = early_exit {
+            drop(job);
+            let detail = summarize_log(&log.lock());
+            let _ = apply_audio(core, old_audio);
+            let _ = core.save_settings();
+            let msg = if detail.is_empty() { format!("BlueCaster stopped immediately ({st})") } else { format!("BlueCaster couldn't start: {detail}") };
+            core.bluecaster.inner.lock().last_message = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let mut inner = core.bluecaster.inner.lock();
+        inner.child = Some(child);
+        inner.job = job;
+        inner.running = Some(Running { address, name, codec, log });
+        inner.prev_audio = Some(snapshot);
+        inner.last_message = None;
+        drop(inner);
+        core.log("system", "BlueCaster: streaming Waddle audio to Bluetooth (hi-fi codec)");
+        Ok(make_update(core))
+    }
+}
+
+fn restore_waddle_audio(core: &Core, snap: AudioSnapshot, wait_for_endpoint: bool) -> (Vec<String>, bool) {
+    let mut warnings = Vec::new();
+    let mut available = crate::engine::list_devices();
+    if let Some(want) = snap.device.as_deref() {
+        let mut tries = 0;
+        while wait_for_endpoint && !available.iter().any(|d| d.name == want) && tries < 28 {
+            std::thread::sleep(Duration::from_millis(120));
+            available = crate::engine::list_devices();
+            tries += 1;
+        }
+    }
+    let device_restored = match snap.device.as_deref() {
+        Some(name) => available.iter().any(|d| d.name == name),
+        None => true,
+    };
+    let mut restored = core.settings.lock().audio.clone();
+    restored.device = match snap.device {
+        Some(name) if device_restored => Some(name),
+        _ => None,
+    };
+    restored.output_mode = snap.output_mode;
+    if let Err(e) = apply_audio(core, restored) {
+        warnings.push(format!("Waddle output settings weren't restored: {e}"));
+    }
+    (warnings, device_restored)
+}
+
+/// One-click disable: kill BlueCaster's CLI child (no UAC prompt; the adapter
+/// stays on BlueCaster's driver so the next Turn on is also prompt-free).
+pub fn stop(core: &Core) -> Result<BluecasterUpdate, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = core;
+        return Err("BlueCaster is only available on Windows".into());
+    }
+    #[cfg(windows)]
+    {
+        let _g = core.bluecaster.op.lock();
+        let (snapshot, was_streaming) = {
+            let mut inner = core.bluecaster.inner.lock();
+            let snap = inner.prev_audio.take();
+            let was = inner.child.is_some();
+            Bluecaster::stop_child_locked(&mut inner);
+            inner.last_message = None;
+            (snap, was)
+        };
+        let mut warnings: Vec<String> = Vec::new();
+        if let Some(snap) = snapshot {
+            let (w, device_restored) = restore_waddle_audio(core, snap.clone(), false);
+            warnings.extend(w);
+            if !device_restored {
+                // The adapter stays on BlueCaster's driver, so the Bluetooth
+                // endpoint is still gone: keep the original device pending and
+                // apply it when Give Bluetooth back returns the adapter.
+                core.bluecaster.inner.lock().prev_audio = Some(snap);
+            }
+        }
+        let _ = core.save_settings();
+        core.bluecaster.invalidate();
+        if was_streaming {
+            core.log("system", "BlueCaster: stopped Bluetooth streaming");
+        }
+        if let Some(w) = warnings.first() {
+            core.bluecaster.inner.lock().last_message = Some(w.clone());
+        }
+        Ok(make_update(core))
+    }
+}
+
+/// Explicit "Send adapter to BlueCaster" button (one UAC prompt).
+pub fn prepare_adapter(core: &Core) -> Result<BluecasterUpdate, String> {
+    let _g = core.bluecaster.op.lock();
+    core.bluecaster.inner.lock().last_message = None;
+    if let Err(e) = assign_adapter_to_bluecaster(core) {
+        core.bluecaster.inner.lock().last_message = Some(e.clone());
+        return Err(e);
+    }
+    core.log("system", "BlueCaster: adapter handed to BlueCaster");
+    Ok(make_update(core))
+}
+
+/// Explicit "Give Bluetooth back to Windows" button (one UAC prompt).
+pub fn restore_adapter(core: &Core) -> Result<BluecasterUpdate, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = core;
+        return Err("BlueCaster is only available on Windows".into());
+    }
+    #[cfg(windows)]
+    {
+        let _g = core.bluecaster.op.lock();
+        if core.bluecaster.status().streaming {
+            return Err("Turn off BlueCaster streaming before giving Bluetooth back to Windows.".into());
+        }
+        let snapshot = core.bluecaster.inner.lock().prev_audio.take();
+        core.bluecaster.inner.lock().last_message = None;
+        if let Err(e) = restore_adapter_to_windows(core) {
+            core.bluecaster.inner.lock().prev_audio = snapshot;
+            core.bluecaster.inner.lock().last_message = Some(e.clone());
+            return Err(e);
+        }
+        let mut warnings = Vec::new();
+        if let Some(snap) = snapshot {
+            let (w, device_restored) = restore_waddle_audio(core, snap.clone(), true);
+            warnings.extend(w);
+            if !device_restored {
+                core.bluecaster.inner.lock().prev_audio = Some(snap);
+            }
+            let _ = core.save_settings();
+        }
+        core.bluecaster.invalidate();
+        core.log("system", "BlueCaster: adapter given back to Windows");
+        if let Some(w) = warnings.first() {
+            core.bluecaster.inner.lock().last_message = Some(w.clone());
+        }
+        Ok(make_update(core))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_normalized_and_validated() {
+        assert_eq!(normalize_address("d4:fb:a4:b7:57:f2").as_deref(), Some("D4:FB:A4:B7:57:F2"));
+        assert_eq!(normalize_address("D4-FB-A4-B7-57-F2").as_deref(), Some("D4:FB:A4:B7:57:F2"));
+        assert_eq!(normalize_address("d4fba4b757f2").as_deref(), Some("D4:FB:A4:B7:57:F2"));
+        assert_eq!(normalize_address("not-an-address"), None);
+        assert_eq!(normalize_address("D4:FB:A4"), None);
+    }
+
+    #[test]
+    fn codec_values_are_checked() {
+        assert_eq!(normalize_codec("LDAC"), "ldac");
+        assert_eq!(normalize_codec(" aptxhd "), "aptxhd");
+        assert_eq!(normalize_codec("auto"), "auto");
+        assert_eq!(normalize_codec("bogus"), "auto");
+    }
+
+    #[test]
+    fn summarize_log_truncates_on_char_boundaries() {
+        let mut log = VecDeque::new();
+        log.push_back(format!("Привет 🎧 {}", "é".repeat(400)));
+        let s = summarize_log(&log);
+        assert!(s.chars().count() <= 321, "truncated to 320 chars plus ellipsis: {}", s.chars().count());
+        assert!(s.starts_with('…'));
+    }
+
+    #[test]
+    fn ps_helpers_escape_quotes_and_spaces() {
+        assert_eq!(ps_single_quote("C:\\A'B.ps1"), "C:\\A''B.ps1");
+        assert_eq!(win_arg("plain"), "plain");
+        assert_eq!(win_arg("two words"), "\"two words\"");
+    }
+
+    #[test]
+    fn cli_args_capture_only_waddle_with_fallback() {
+        let a = build_args("D4:FB:A4:B7:57:F2", "Stone 190 Pro", "ldac", "djpenguin.exe");
+        assert_eq!(a[0], "--cli");
+        assert!(a.windows(2).any(|w| w == ["-d", "D4:FB:A4:B7:57:F2"]));
+        assert!(a.windows(2).any(|w| w == ["--device-name", "Stone 190 Pro"]));
+        assert!(a.windows(2).any(|w| w == ["-c", "ldac"]));
+        assert!(a.windows(2).any(|w| w == ["-m", "app"]));
+        assert!(a.windows(2).any(|w| w == ["--app", "djpenguin.exe"]));
+        assert!(a.contains(&"--fallback".to_string()));
+
+        let b = build_args("D4:FB:A4:B7:57:F2", "  ", "bogus", "djpenguin.exe");
+        assert!(!b.iter().any(|x| x == "--device-name"), "empty name is omitted");
+        assert!(b.windows(2).any(|w| w == ["-c", "auto"]), "unknown codec falls back to auto");
+    }
+
+    #[test]
+    fn device_list_comes_from_devices_txt_and_profiles() {
+        let root = std::env::temp_dir().join(format!("waddle-bc-devices-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(root.join("devices")).unwrap();
+        std::fs::write(root.join("devices").join("devices.txt"), "24:09:12:B3:C1:2C|Moondrop Space Travel\nbad line\n").unwrap();
+        std::fs::write(
+            root.join("profiles.json"),
+            r#"{"profiles":[{"device_address":"24:09:12:B3:C1:2C","device_name":"Moondrop Space Travel"},{"device_address":"D4:FB:A4:B7:57:F2","device_name":"Stone 190 Pro"}]}"#,
+        )
+        .unwrap();
+        let devs = list_devices_in(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].name, "Moondrop Space Travel");
+        assert_eq!(devs[1].address, "D4:FB:A4:B7:57:F2");
+        assert_eq!(devs[1].name, "Stone 190 Pro");
+    }
+
+    #[test]
+    fn codec_detail_is_read_from_cli_output() {
+        let mut log = VecDeque::new();
+        log.push_back("[Streaming] Connected".into());
+        log.push_back("Codec: AAC | Bitrate: 247 kbps | Sample rate: 48000 Hz | Channels: 2".into());
+        assert_eq!(codec_detail(&log).as_deref(), Some("AAC | Bitrate: 247 kbps | Sample rate: 48000 Hz | Channels: 2"));
+        let empty = VecDeque::new();
+        assert_eq!(codec_detail(&empty), None);
+    }
+
+    #[test]
+    fn driver_record_filename_matches_bluecaster_layout() {
+        assert_eq!(
+            driver_record_filename("USB\\VID_8087&PID_0026\\5&13F14556&0&10"),
+            "USB_VID_8087_PID_0026_5_13F14556_0_10.json"
+        );
+        assert_eq!(driver_record_filename("USB\\VID_0BDA&PID_8771"), "USB_VID_0BDA_PID_8771.json");
+    }
+
+    #[test]
+    fn adapter_instance_found_in_driver_record_and_caps() {
+        let root = std::env::temp_dir().join(format!("waddle-bc-adapter-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(root.join("adapters").join("driver")).unwrap();
+        std::fs::write(
+            root.join("adapters").join("driver").join("USB_VID_8087_PID_0026.json"),
+            r#"{"ok":true,"command":"assign","instance_id":"USB\\VID_8087&PID_0026\\5&13F14556&0&10","state":{"kind":"winusb"}}"#,
+        )
+        .unwrap();
+        let found = known_adapter_instance(&root);
+        assert_eq!(found.as_deref(), Some("USB\\VID_8087&PID_0026\\5&13F14556&0&10"));
+
+        // Without a driver record, adapter_caps.json supplies the instance id.
+        let _ = std::fs::remove_dir_all(root.join("adapters").join("driver"));
+        std::fs::write(
+            root.join("adapters").join("adapter_caps.json"),
+            r#"{"68:C6:AC:B4:18:6E":{},"USB\\VID_8087&PID_0026\\5&13F14556&0&10":{"address":"68:C6:AC:B4:18:6E"}}"#,
+        )
+        .unwrap();
+        let found = known_adapter_instance(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.as_deref(), Some("USB\\VID_8087&PID_0026\\5&13F14556&0&10"));
+    }
+}
