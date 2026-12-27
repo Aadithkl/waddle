@@ -1136,7 +1136,7 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
     // organic/live tracks shouldn't get a tempo-synced echo wash). An unsynced drop_swap has no
     // overlap to drift and stays a clean hard cut at native tempo.
     let drifting = from.bpm_stability == crate::analysis::BpmStability::Drifting || to.bpm_stability == crate::analysis::BpmStability::Drifting;
-    let drifting_beatmatch = style.beatmatched() && drifting && !(style == Style::DropSwap && !synced);
+    let drifting_beatmatch = style.beatmatched() && drifting && (style != Style::DropSwap || synced);
     if drifting_beatmatch {
         let bad = if to.bpm_stability == crate::analysis::BpmStability::Drifting { to } else { from };
         let ev = GateEvent {
@@ -1347,9 +1347,10 @@ pub fn resolve_with(plan: &TransitionPlan, from: &Analysis, to: &Analysis, maste
         }
     }
 
-    // ---- melodic clash gate: key clash plus dense midrange on both sides for > 4 bars
+    // ---- melodic clash gate (overlapping styles: blends + custom): key clash plus dense
+    // midrange on both sides for > 4 bars
     let kd = key_distance(&from.camelot, &to.camelot);
-    if kd > 2 {
+    if (blends || style == Style::Custom) && kd > 2 {
         let dense = dense_mid_overlap_bars(from, to, mix_out, mix_in, length);
         if dense > 4 {
             if !gate.human {
@@ -2400,7 +2401,7 @@ mod tests {
     }
 
     #[test]
-    fn melodic_clash_shortens_or_falls_back_on_dense_discordant_blends() {
+    fn melodic_clash_shortens_dense_discordant_blends() {
         let mut from = track(128, &[("intro", 0, 16), ("drop", 16, 96), ("outro", 96, 128)]);
         from.camelot = "8A".into();
         from.bar_mid = vec![0.8; 128];
@@ -2431,6 +2432,14 @@ mod tests {
         assert_eq!((rh.style, rh.length_bars), (Style::Blend, 16.0));
         let hg = rh.gates.iter().find(|g| g.gate == "melodic_clash").unwrap();
         assert!(!hg.auto_corrected && hg.fallback.is_empty());
+        // Custom lanes overlap too: the broadened gate shortens them the same way.
+        let mut pc = plan(Style::Custom);
+        pc.length_bars = Some(16.0);
+        pc.mix_out_bar = Some(64.0);
+        pc.mix_in_bar = Some(32.0);
+        let rc = resolve(&pc, &from, &to, 128.0);
+        assert_eq!((rc.style, rc.length_bars), (Style::Custom, 4.0));
+        assert!(rc.gates.iter().any(|g| g.gate == "melodic_clash" && g.auto_corrected && g.fallback == "4-bar overlap"));
     }
 
     #[test]
