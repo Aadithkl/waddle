@@ -51,6 +51,37 @@ mod tests {
         assert_eq!(ext_from_url("https://cdn.example.com/a/noext"), None);
         assert_eq!(ext_from_url("https://cdn.example.com/a/b.toolongext"), None);
     }
+
+    #[test]
+    fn sniffs_youtube_container_from_magic_bytes() {
+        assert_eq!(sniff_audio_ext(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"), "webm");
+        assert_eq!(sniff_audio_ext(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"), "m4a");
+        assert_eq!(sniff_audio_ext(b"OggS\x00\x02"), "ogg");
+        assert_eq!(sniff_audio_ext(b"fLaC\x00\x00"), "flac");
+        assert_eq!(sniff_audio_ext(b"ID3\x04\x00"), "mp3");
+        assert_eq!(sniff_audio_ext(b"\xff\xfb\x90\x00"), "mp3");
+        assert_eq!(sniff_audio_ext(b""), "mp3");
+    }
+}
+
+/// Guess the audio container from its first bytes. YouTube's original stream is
+/// m4a (AAC) with an MP3 fallback; ogg/flac/wav cover other streamed sources.
+/// webm is detected only so callers can give a clear "Opus not supported" error
+/// (Symphonia 0.5 has no Opus decoder).
+pub(crate) fn sniff_audio_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        "m4a"
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        "webm"
+    } else if bytes.starts_with(b"OggS") {
+        "ogg"
+    } else if bytes.starts_with(b"fLaC") {
+        "flac"
+    } else if bytes.starts_with(b"RIFF") {
+        "wav"
+    } else {
+        "mp3"
+    }
 }
 
 pub(crate) fn ext_from_url(url: &str) -> Option<String> {
@@ -68,7 +99,7 @@ fn decode_bytes(bytes: std::sync::Arc<Vec<u8>>, ext: &str) -> Result<Decoded> {
 }
 
 /// Decode a library track: a local file, or a streamed track (Audius / Internet
-/// Archive / Jamendo, fetched into memory for this session).
+/// Archive / Jamendo / YouTube, fetched into memory for this session).
 pub fn load(path: &str) -> Result<Decoded> {
     if path.starts_with(crate::stems::SCHEME) {
         return crate::stems::load(path);
@@ -100,7 +131,14 @@ pub fn load(path: &str) -> Result<Decoded> {
         return Err(last_err.unwrap_or_else(|| anyhow!("couldn't stream from Jamendo")));
     }
     if let Some(id) = path.strip_prefix(crate::youtube::SCHEME) {
-        return decode_bytes(fetch_stream(|| crate::youtube::fetch_audio(id))?, "mp3");
+        // Primary: original m4a (AAC); fallback: MP3. Sniff the container rather
+        // than trusting the extension.
+        let bytes = fetch_stream(|| crate::youtube::fetch_audio(id))?;
+        let ext = sniff_audio_ext(&bytes);
+        if ext == "webm" {
+            return Err(anyhow!("YouTube returned a webm/Opus stream, which this build's decoder doesn't support"));
+        }
+        return decode_bytes(bytes, ext);
     }
     decode_file(Path::new(path))
 }

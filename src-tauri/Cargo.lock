@@ -1006,6 +1006,7 @@ dependencies = [
  "tokio",
  "ureq",
  "walkdir",
+ "windows 0.54.0",
 ]
 
 [[package]]

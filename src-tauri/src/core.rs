@@ -2650,7 +2650,7 @@ impl Core {
         // if settings already point at the controller (saved from a previous session), the
         // "previous" output to restore on unplug is the system default
         let current = if current.device.as_deref() == Some(dev.name.as_str()) { Default::default() } else { current };
-        let new_cfg = crate::engine::AudioConfig { device: Some(dev.name.clone()), sample_rate: None, buffer_size: current.buffer_size, master_out: Some([0, 1]), cue_out: cue };
+        let new_cfg = crate::engine::AudioConfig { device: Some(dev.name.clone()), sample_rate: None, buffer_size: current.buffer_size, master_out: Some([0, 1]), cue_out: cue, output_mode: current.output_mode.clone() };
         match self.engine.reconfigure(new_cfg.clone()) {
             Ok(_) => {
                 *self.audio_before_controller.lock() = Some(current);

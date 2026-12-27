@@ -315,14 +315,11 @@ impl Voice {
                     break;
                 }
             }
-            let k = self.pos as usize;
-            let t = (self.pos - k as f64) as f32;
             let g = self.gain * self.fade;
-            for c in 0..2 {
-                let a = b.samples[k * 2 + c];
-                let bb = b.samples[(k + 1) * 2 + c];
-                out[2 * i + c] += (a + (bb - a) * t) * g;
-            }
+            // Same band-limited interpolator as the decks: clean pitch-shifted loops.
+            let (vl, vr) = crate::resample::sample(&b.samples, b.samples.len() / 2, self.pos, step);
+            out[2 * i] += vl * g;
+            out[2 * i + 1] += vr * g;
             self.pos += step;
         }
     }
