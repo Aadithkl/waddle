@@ -10,7 +10,8 @@
 //! Design notes:
 //! - Exclusive mode bypasses the Windows mixer / APOs / enhancements and lets
 //!   Waddle pick a PCM format the endpoint accepts (float32, int32, 24-in-32,
-//!   24-bit packed, int16) and a rate (default 48 kHz for DJ work). It is probed
+//!   24-bit packed, int16) and a rate (highest sample rate the endpoint accepts,
+//!   trying 384 → 352.8 → 192 → 176.4 → 96 → 88.2 → 48 → 44.1 → 32 kHz). It is probed
 //!   per endpoint and never assumed: Bluetooth A2DP endpoints reject exclusive
 //!   mode and are served by the shared cpal path instead. Exclusive mode is
 //!   stereo-only (no separate cue output) and always uses the device's default
@@ -98,8 +99,8 @@ pub fn is_virtual_cable(name: &str) -> bool {
 /// rate) are offered in descending order so the DJ profile uses the highest
 /// rate the DAC accepts and steps down only when the endpoint rejects one.
 pub fn rate_candidates(explicit: Option<u32>, mix_rate: Option<u32>) -> Vec<u32> {
-    if let Some(r) = explicit {
-        return if r > 0 { vec![r] } else { Vec::new() };
+    if let Some(r) = explicit.filter(|r| *r > 0) {
+        return vec![r];
     }
     let mut v: Vec<u32> = vec![384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000];
     if let Some(m) = mix_rate.filter(|m| *m > 0) {
@@ -720,8 +721,10 @@ mod imp {
         !result.is_err() && result != windows::Win32::Foundation::S_FALSE
     }
 
-    /// Pick (format, rate): an explicit rate first, else 48 kHz (DJ house rate),
-    /// then 44.1 kHz, the device mix rate, and higher rates if that's all it offers.
+    /// Pick (format, rate): an explicit `want_rate` if set, otherwise the highest
+    /// standard rate the endpoint accepts (384 → 352.8 → 192 → 176.4 → 96 → 88.2
+    /// → 48 → 44.1 → 32 kHz, plus its mix rate). At each rate the best word
+    /// length is chosen first (f32 → i32 → i24 → i24 packed → i16).
     unsafe fn pick_format(client: &IAudioClient, want_rate: Option<u32>, mix_rate: Option<u32>) -> Option<(PcmFormat, u32)> {
         // Highest rate first (384 → 32 kHz), best word length first at each rate.
         for rate in super::rate_candidates(want_rate, mix_rate) {
@@ -771,10 +774,11 @@ mod imp {
         out
     }
 
-    /// Mix format summary + first few IsFormatSupported attempts, for diagnostics.
+    /// Mix format summary + first few IsFormatSupported attempts (same highest-first
+    /// rate order as `pick_format`), for diagnostics.
     unsafe fn diagnostic(client: &IAudioClient, mix_rate: Option<u32>) -> String {
         let mut s = format!("no exclusive format accepted (mix rate {:?})", mix_rate);
-        for rate in [48_000u32, 44_100] {
+        for rate in super::rate_candidates(None, mix_rate).into_iter().take(5) {
             for fmt in [PcmFormat::F32, PcmFormat::I24, PcmFormat::I16] {
                 let wfx = wave_format(rate, fmt);
                 let hr = client.IsFormatSupported(Audio::AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx.Format, None);
@@ -847,7 +851,8 @@ mod tests {
         assert_eq!(odd.first().copied(), Some(384_000));
         assert!(odd.contains(&64_000));
         assert_eq!(rate_candidates(Some(96_000), Some(48_000)), vec![96_000]);
-        assert!(rate_candidates(Some(0), None).is_empty());
+        // 0 is not a valid explicit rate: treat as unset and use the auto list
+        assert_eq!(rate_candidates(Some(0), Some(48_000)).first().copied(), Some(384_000));
     }
 
     #[test]

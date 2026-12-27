@@ -116,6 +116,10 @@ fn num_str(v: &Value) -> Option<String> {
 /// Playable files of a release, best quality first: lossless (FLAC/WAV/AIFF/ALAC)
 /// ahead of MP3/Ogg, higher bitrate first; lossy files under 128 kbps are rejected.
 fn pick_files(md: &Value, min_secs: f64) -> Vec<(String, f64, u64, crate::quality::Quality)> {
+    pick_files_inner(md, min_secs, false)
+}
+
+fn pick_files_inner(md: &Value, min_secs: f64, allow_low: bool) -> Vec<(String, f64, u64, crate::quality::Quality)> {
     let files = md["files"].as_array().cloned().unwrap_or_default();
     let mut found: Vec<(usize, String, f64, u64, crate::quality::Quality)> = Vec::new();
     for (order, f) in files.iter().enumerate() {
@@ -134,8 +138,10 @@ fn pick_files(md: &Value, min_secs: f64) -> Vec<(String, f64, u64, crate::qualit
         let fmt = f["format"].as_str().unwrap_or("");
         let meta_kbps = num_str(&f["bitrate"]).and_then(|s| s.trim().parse::<f64>().ok());
         let Some(q) = crate::quality::from_format(fmt, size, dur, meta_kbps) else { continue };
-        if q.low_quality {
-            continue; // reject 64/96 kbps derivatives and other worst-quality files
+        // Search hides worst-quality lossy derivatives; resolving a specific id keeps
+        // them so the add tool can return its structured "low quality, pick another" reply.
+        if q.low_quality && !allow_low {
+            continue;
         }
         found.push((order, name, dur, size, q));
     }
@@ -150,11 +156,15 @@ fn humanize_title(file_name: &str) -> String {
 }
 
 fn tracks_from_metadata(identifier: &str, md: &Value, plays: u64, per_item: usize, min_secs: f64) -> Vec<IaTrack> {
+    tracks_from_metadata_inner(identifier, md, plays, per_item, min_secs, false)
+}
+
+fn tracks_from_metadata_inner(identifier: &str, md: &Value, plays: u64, per_item: usize, min_secs: f64, allow_low: bool) -> Vec<IaTrack> {
     let meta = &md["metadata"];
     let artist = meta_str(&meta["creator"]);
     let genre = meta_str(&meta["genre"]);
     let license = humanize_license(&meta_str(&meta["licenseurl"]));
-    pick_files(md, min_secs)
+    pick_files_inner(md, min_secs, allow_low)
         .into_iter()
         .take(per_item)
         .map(|(name, duration, _, quality)| IaTrack {
@@ -259,7 +269,7 @@ pub fn track(id: &str) -> Result<IaTrack> {
     let id = raw_id(id);
     let (identifier, _) = id.split_once('/').ok_or_else(|| anyhow!("bad archive id {id}"))?;
     let md = metadata(identifier)?;
-    tracks_from_metadata(identifier, &md, 0, usize::MAX, 0.0)
+    tracks_from_metadata_inner(identifier, &md, 0, usize::MAX, 0.0, true)
         .into_iter()
         .find(|t| raw_id(&t.id) == id)
         .ok_or_else(|| anyhow!("that archive file can't be streamed (missing, too long, or removed)"))
@@ -349,6 +359,26 @@ mod tests {
         assert_eq!(ts[2].id, "ia:rel1/c_song_two.mp3");
         assert_eq!(ts[2].artist, "Some Artist");
         assert!(!ts[2].quality.low_quality && ts[2].quality.bitrate_kbps.unwrap() > 128);
+    }
+
+    #[test]
+    fn resolving_a_low_quality_file_keeps_it_for_the_structured_skip() {
+        let md = json!({
+            "metadata": {"creator": "Lo"},
+            "files": [
+                {"name": "low.mp3", "format": "64Kbps MP3", "size": "480000", "length": "60"},
+                {"name": "good.mp3", "format": "MP3", "size": "3000000", "length": "180"}
+            ]
+        });
+        // search hides the 64 kbps derivative...
+        let shown = tracks_from_metadata("rel3", &md, 0, 10, 30.0);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].title, "good");
+        // ...but resolving that exact id returns it flagged low_quality so add_from_archive can skip it with guidance
+        let all = tracks_from_metadata_inner("rel3", &md, 0, usize::MAX, 0.0, true);
+        let low = all.iter().find(|t| t.title == "low").expect("low file resolvable");
+        assert!(low.quality.low_quality);
+        assert_eq!(low.quality.grade, "low");
     }
 
     #[test]

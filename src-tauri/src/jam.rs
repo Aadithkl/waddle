@@ -64,6 +64,18 @@ fn quality_from_url(url: &str) -> crate::quality::Quality {
     }
 }
 
+/// Whether a track returned for a requested format actually meets that tier.
+/// Jamendo may substitute a lower format when the requested one is unavailable:
+/// a `flac` reply only counts if it is lossless; an `mp32` reply counts unless it
+/// is below the low-quality threshold (then the 96k fallback is tried last).
+fn acceptable_for(requested: &str, q: &crate::quality::Quality) -> bool {
+    match requested {
+        "flac" => q.lossless,
+        "mp32" => q.lossless || !q.low_quality,
+        _ => true,
+    }
+}
+
 fn agent() -> &'static ureq::Agent {
     static A: OnceLock<ureq::Agent> = OnceLock::new();
     A.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(30)).build())
@@ -200,7 +212,7 @@ pub fn track(id: &str) -> Result<JamTrack> {
     let mut last_err = None;
     for fmt in ["flac", "mp32", "mp31"] {
         match track_with_format(id, fmt) {
-            Ok(Some(t)) if !t.audio_url.is_empty() => return Ok(t),
+            Ok(Some(t)) if !t.audio_url.is_empty() && acceptable_for(fmt, &t.quality) => return Ok(t),
             Ok(_) => {}
             Err(e) => last_err = Some(e),
         }
@@ -303,5 +315,38 @@ mod tests {
         let v = json!({"headers": {"status": "failed", "error_message": "invalid client_id"}, "results": []});
         assert_eq!(check_headers(&v).unwrap_err().to_string(), "Jamendo: invalid client_id");
         assert!(check_headers(&json!({"headers": {"status": "success"}})).is_ok());
+    }
+
+    #[test]
+    fn quality_from_url_recognises_formats() {
+        let flac = quality_from_url("https://prod.storage.jamendo.com/download/track/1/flac/");
+        assert!(flac.lossless && flac.label.contains("FLAC"));
+        let vbr = quality_from_url("https://prod.storage.jamendo.com/?trackid=1&format=mp32");
+        assert_eq!((vbr.bitrate_kbps, vbr.low_quality), (Some(192), false));
+        let ogg = quality_from_url("https://prod.storage.jamendo.com/?trackid=1&format=ogg");
+        assert_eq!((ogg.bitrate_kbps, ogg.low_quality), (Some(112), true));
+        let low = quality_from_url("https://prod.storage.jamendo.com/?trackid=1&format=mp31");
+        assert_eq!((low.bitrate_kbps, low.low_quality), (Some(96), true));
+        assert_eq!(quality_from_url("https://stream.example/unknown").grade, "unknown");
+    }
+
+    #[test]
+    fn format_fallback_requires_the_requested_tier() {
+        let flac = quality_from_url("https://x/download/track/1/flac/");
+        let vbr = quality_from_url("https://x/?format=mp32");
+        let low = quality_from_url("https://x/?format=mp31");
+        let unknown = crate::quality::Quality::unknown();
+        // A "flac" request that silently returned mp3 must not be accepted as flac
+        assert!(acceptable_for("flac", &flac));
+        assert!(!acceptable_for("flac", &vbr));
+        assert!(!acceptable_for("flac", &low));
+        assert!(!acceptable_for("flac", &unknown));
+        // mp32 accepts VBR / unknown (unlabelled mp3) but rejects a 96k substitute
+        assert!(acceptable_for("mp32", &vbr));
+        assert!(acceptable_for("mp32", &flac));
+        assert!(acceptable_for("mp32", &unknown));
+        assert!(!acceptable_for("mp32", &low));
+        // Last-resort tier always accepts so the add tool can grade/skip it
+        assert!(acceptable_for("mp31", &low));
     }
 }
