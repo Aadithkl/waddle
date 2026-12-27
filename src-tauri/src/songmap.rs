@@ -276,6 +276,15 @@ mod tests {
             loudness_db: -8.0,
             grid_orig: None,
             phrase_group: Vec::new(),
+            bar_mid: Vec::new(),
+            bar_high: Vec::new(),
+            lufs: 0.0,
+            peak_db: 0.0,
+            bpm_stability: crate::analysis::BpmStability::Unknown,
+            grid_fit: 0.0,
+            phrase_anchor: 0,
+            beats: Vec::new(),
+            downbeats: Vec::new(),
         }
     }
 

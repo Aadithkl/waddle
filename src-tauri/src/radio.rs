@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::recorder::RecTap;
+use crate::winproc::HideWindow;
 
 /// Booth and logosctl have a build for this Mac (Apple silicon) or for Windows x86_64 —
 /// but the Booth modules (.lgx) upstream only ship darwin/linux variants, so on Windows
@@ -321,6 +322,7 @@ impl Radio {
             .arg(dl.join(ASSETS[0].file))
             .arg("-C")
             .arg(&self.dir)
+            .hide_window()
             .output()?
         };
         if !out.status.success() {
@@ -356,6 +358,7 @@ impl Radio {
         c.env("LOGOSCTL_CONFIG_DIR", self.dir.join("session")).env("HOME", &home).env("CFFIXED_USER_HOME", &home);
         let off = self.ports.load(Ordering::Relaxed);
         c.envs(TCP_PORTS.iter().chain(UDP_PORTS).map(|(k, p)| (k, (p + off).to_string()))).current_dir(&self.dir).stdin(Stdio::null());
+        c.hide_window();
         c
     }
 
@@ -744,6 +747,7 @@ impl Encoder {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .hide_window()
             .spawn()
             .context("couldn't start the encoder")?;
         let mut pipe = child.stdin.take().unwrap();

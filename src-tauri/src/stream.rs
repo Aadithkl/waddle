@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::radio::{download, to_s16, Asset};
 use crate::recorder::RecTap;
+use crate::winproc::HideWindow;
 
 #[cfg(target_arch = "aarch64")]
 const ENCODER: Asset = Asset {
@@ -284,6 +285,7 @@ impl Stream {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
+                    .hide_window()
                     .spawn();
             }
         }
@@ -526,6 +528,7 @@ impl Encoder {
             sound = Some(tx);
             sound_rx = Some(rx);
         }
+        cmd.hide_window();
         let mut child = cmd.spawn().context("couldn't start the encoder")?;
         drop(cmd); // our copies of the read ends: the writers must notice when ffmpeg is gone
         drop(sound_rx);

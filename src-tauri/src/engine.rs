@@ -21,6 +21,9 @@ pub struct TrackBuf {
     pub sr: u32,
     pub bpm: f64,
     pub first_beat: f64,
+    /// Loudness-match trim (linear gain, 1.0 = unchanged). Computed when the track is loaded,
+    /// never touches the audio data.
+    pub trim: f32,
 }
 
 impl TrackBuf {
@@ -740,6 +743,11 @@ impl Deck {
                 r *= g;
             }
         }
+        // loudness-match trim (only when set: leave bit-identical when 1.0)
+        if (b.trim - 1.0).abs() > 1e-6 {
+            l *= b.trim;
+            r *= b.trim;
+        }
         (l, r)
     }
 
@@ -1298,7 +1306,7 @@ impl Engine {
                 let d = &mut self.decks[deck];
                 if let Some(b) = d.buf.as_ref().filter(|b| b.track_id == track_id) {
                     // (a small header over the same audio — a rare, hand-made edit)
-                    let nb = Arc::new(TrackBuf { track_id, samples: b.samples.clone(), sr: b.sr, bpm, first_beat });
+                    let nb = Arc::new(TrackBuf { track_id, samples: b.samples.clone(), sr: b.sr, bpm, first_beat, trim: b.trim });
                     if let Some(old) = d.buf.replace(nb) {
                         let _ = self.garbage.try_send(old);
                     }
@@ -2322,12 +2330,21 @@ mod tests {
             loudness_db: -10.0,
             grid_orig: None,
             phrase_group: Vec::new(),
+            bar_mid: Vec::new(),
+            bar_high: Vec::new(),
+            lufs: 0.0,
+            peak_db: 0.0,
+            bpm_stability: crate::analysis::BpmStability::Unknown,
+            grid_fit: 0.0,
+            phrase_anchor: 0,
+            beats: Vec::new(),
+            downbeats: Vec::new(),
         }
     }
 
     fn buf(id: i64, a: &Analysis, sr: u32) -> Arc<TrackBuf> {
         let frames = (a.duration * sr as f64) as usize;
-        Arc::new(TrackBuf { track_id: id, samples: Arc::new(vec![0.1; frames * 2]), sr, bpm: a.bpm, first_beat: a.first_beat })
+        Arc::new(TrackBuf { track_id: id, samples: Arc::new(vec![0.1; frames * 2]), sr, bpm: a.bpm, first_beat: a.first_beat, trim: 1.0 })
     }
 
     #[test]
@@ -2558,7 +2575,7 @@ mod tests {
             }).collect()
         };
         let orig: Vec<f32> = tone(1000.0, 48000).iter().zip(tone(100.0, 48000)).map(|(a, b)| a + b).collect();
-        let tb = |samples: Vec<f32>, rate: u32| Arc::new(TrackBuf { track_id: 1, samples: Arc::new(samples), sr: rate, bpm: 120.0, first_beat: 0.0 });
+        let tb = |samples: Vec<f32>, rate: u32| Arc::new(TrackBuf { track_id: 1, samples: Arc::new(samples), sr: rate, bpm: 120.0, first_beat: 0.0, trim: 1.0 });
         tx.send(Cmd::Load { deck: 0, buf: tb(orig, 48000), pos_sec: 0.0 }).unwrap();
         tx.send(Cmd::SetStems { deck: 0, track_id: 1, vocals: tb(tone(1000.0, 44100), 44100), music: tb(tone(100.0, 44100), 44100), valid: vec![] }).unwrap();
         tx.send(Cmd::Play(0)).unwrap();
@@ -2596,7 +2613,7 @@ mod tests {
         let later = run(&mut e);
         assert!(later.0 < full.0 * 0.03, "once separated: {later:?}");
         // the queue blends into the next song: the outgoing song fades out still without vocals
-        let silent = Arc::new(TrackBuf { track_id: 2, samples: Arc::new(vec![0.0; 48000 * 2 * 8]), sr: 48000, bpm: 120.0, first_beat: 0.0 });
+        let silent = Arc::new(TrackBuf { track_id: 2, samples: Arc::new(vec![0.0; 48000 * 2 * 8]), sr: 48000, bpm: 120.0, first_beat: 0.0, trim: 1.0 });
         tx.send(Cmd::SetNext { deck: 0, item: Some(Box::new(DeckItem { uid: 7, buf: silent, start_sec: 0.0, end_sec: 8.0, segment: false, fade_beats: 8.0, sync_range: 0.08, stems: None })) }).unwrap();
         e.process(&mut vec![0f32; 128], 2);
         e.fire_next(0, true);
@@ -2696,7 +2713,7 @@ mod tests {
                 [x, x]
             })
             .collect();
-        Arc::new(TrackBuf { track_id: id, samples: Arc::new(samples), sr: 48000, bpm: 120.0, first_beat: 0.0 })
+        Arc::new(TrackBuf { track_id: id, samples: Arc::new(samples), sr: 48000, bpm: 120.0, first_beat: 0.0, trim: 1.0 })
     }
 
     fn run_secs(e: &mut Engine, secs: f64) -> Vec<f32> {
@@ -2934,7 +2951,7 @@ mod tests {
         // a silent deck playing at 120 BPM (a beat = 0.5 s) as the master
         tx.send(Cmd::Load { deck: 0, buf: tone_buf(1, 0.0, 30.0, false), pos_sec: 1.1 }).unwrap();
         tx.send(Cmd::Play(0)).unwrap();
-        let click = Arc::new(TrackBuf { track_id: 0, samples: Arc::new([vec![0.9f32; 2 * 48], vec![0.0; 2 * 4800]].concat()), sr: 48000, bpm: 0.0, first_beat: 0.0 });
+        let click = Arc::new(TrackBuf { track_id: 0, samples: Arc::new([vec![0.9f32; 2 * 48], vec![0.0; 2 * 4800]].concat()), sr: 48000, bpm: 0.0, first_beat: 0.0, trim: 1.0 });
         tx.send(Cmd::SamplerSet { slot: 3, buf: Some(click), gain: 1.0, looped: false, sync: true }).unwrap();
         run_secs(&mut e, 0.05);
         let beat_before = e.decks[0].beat();

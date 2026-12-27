@@ -200,8 +200,11 @@ function RecButton() {
   const click = () => {
     if (render != null) return setMenu((m) => !m);
     if (busy) return;
-    if (rec && video) run(api.recordVideo(false).then(saved("Video", t)));
-    else if (rec) run(api.record(false).then(saved("Mix", t)));
+    if (rec && video) {
+      const mins = Math.max(1, Math.round((rec[1] ?? 0) / 60));
+      toast(`Rendering the video (about ${mins} min at 1080p). You can keep playing — it saves to Music/Waddle/Recordings when done.`, undefined, 9000);
+      run(api.recordVideo(false).then(saved("Video", t)));
+    } else if (rec) run(api.record(false).then(saved("Mix", t)));
     else setMenu((m) => !m);
   };
   const start = (kind: "audio" | "video") => {
@@ -225,15 +228,20 @@ function RecButton() {
       {menu && (
         <div className="rec-menu" role="menu">
           {render != null ? (
-            <button
-              role="menuitem"
-              onClick={() => {
-                setMenu(false);
-                api.cancelVideo();
-              }}
-            >
-              <b>Cancel video</b>
-            </button>
+            <>
+              <div className="rec-note">
+                Rendering {Math.floor(render * 100)}% — this can take a few minutes. Cancelling keeps the audio as a WAV.
+              </div>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  if (window.confirm("Cancel rendering the video? The audio recording will be kept as a WAV.")) api.cancelVideo();
+                }}
+              >
+                <b>Cancel video</b>
+              </button>
+            </>
           ) : (
             <>
               <button role="menuitem" onClick={() => start("audio")}>

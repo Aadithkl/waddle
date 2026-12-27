@@ -13,6 +13,17 @@ pub struct Section {
     pub end_bar: usize,
 }
 
+/// How steady this track's tempo grid is. `Unknown` = not measured yet (old analyses,
+/// short clips, stems without a beat source): never vetoes anything.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BpmStability {
+    #[default]
+    Unknown,
+    Quantized,
+    Drifting,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Analysis {
     pub bpm: f64,
@@ -43,6 +54,33 @@ pub struct Analysis {
     /// numbered in order of first appearance. Empty = not worked out yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phrase_group: Vec<u8>,
+    /// Mid-band (200 Hz – 3 kHz) energy per bar, 0..1, normalized like `bar_bass`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bar_mid: Vec<f32>,
+    /// High-band (> 3 kHz) energy per bar, 0..1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bar_high: Vec<f32>,
+    /// Integrated loudness (ITU-R BS.1770 / EBU R128) in LUFS. 0.0 = not measured (old rows).
+    #[serde(default)]
+    pub lufs: f32,
+    /// Sample peak level in dBFS (0.0 on old rows). Used to clamp loudness matching.
+    #[serde(default)]
+    pub peak_db: f32,
+    /// Tempo grid reliability: quantized tracks can be beat-matched, drifting ones should not.
+    #[serde(default)]
+    pub bpm_stability: BpmStability,
+    /// 0..1: how tightly the beats sit on a constant grid (1 = perfectly steady).
+    #[serde(default)]
+    pub grid_fit: f32,
+    /// Phrase phase (bars 0..7): drop-anchored phrase boundaries are `phrase_anchor + 8k`.
+    #[serde(default)]
+    pub phrase_anchor: u8,
+    /// Beat times in seconds from file start (Beat This!, when the model ran).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beats: Vec<f32>,
+    /// Downbeat times in seconds from file start (Beat This!, when the model ran).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub downbeats: Vec<f32>,
 }
 
 /// Move an analysis onto a new beat grid: per-bar data is re-binned by time, phrases and the
@@ -66,12 +104,24 @@ pub fn regrid(a: &mut Analysis, bpm: f64, first_beat: f64) {
     };
     a.bar_energy = pick(&a.bar_energy);
     a.bar_bass = pick(&a.bar_bass);
+    if !a.bar_mid.is_empty() {
+        a.bar_mid = pick(&a.bar_mid);
+    }
+    if !a.bar_high.is_empty() {
+        a.bar_high = pick(&a.bar_high);
+    }
     a.bpm = bpm;
     a.first_beat = first_beat;
     a.bars = bars;
+    // the beat grid was edited by hand: Beat This! data no longer matches it
+    a.beats.clear();
+    a.downbeats.clear();
+    a.bpm_stability = BpmStability::Unknown;
+    a.grid_fit = 0.0;
     a.sections = detect_sections(&a.bar_energy, &a.bar_bass);
     a.mix_in_bar = 0;
     a.mix_out_bar = pick_mix_out(&a.sections, bars);
+    a.phrase_anchor = phrase_anchor_of(&a.bar_energy, &a.bar_bass);
 }
 
 pub struct Waveform {
@@ -161,35 +211,64 @@ pub fn analyze_with_grid(stereo: &[f32], sr: u32, bpm: f64, first_beat: f64, key
     let d = ((sr as f64 / 11025.0).round() as usize).max(1);
     let asr = sr as f64 / d as f64;
     let ds: Vec<f32> = mono.chunks(d).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
-    let (env, _, _, _) = onset_envelopes(&ds, asr);
+    let (env, _, fps, t0) = onset_envelopes(&ds, asr);
     let beat_sec = 60.0 / bpm;
 
-    // ---- per-bar energy + bass
+    // ---- per-bar energy + bass (<150 Hz) + mid (200 Hz – 3 kHz) + high (> 3 kHz)
     let bar_sec = 4.0 * beat_sec;
     let bars = (((duration - first_beat) / bar_sec).floor().max(0.0)) as usize;
-    let lp_coef = one_pole_coef(150.0, sr as f64);
-    let mut lp = 0.0f32;
-    let bass_sig: Vec<f32> = mono
-        .iter()
-        .map(|&x| {
-            lp += lp_coef * (x - lp);
-            lp
-        })
-        .collect();
+    let lp150 = one_pole_coef(150.0, sr as f64);
+    let lp200 = one_pole_coef(200.0, sr as f64);
+    let lp3k = one_pole_coef(3000.0, sr as f64);
+    let (mut l150, mut l200, mut l3k) = (0.0f32, 0.0f32, 0.0f32);
+    let mut bass_sig = Vec::with_capacity(mono.len());
+    let mut mid_sig = Vec::with_capacity(mono.len());
+    let mut high_sig = Vec::with_capacity(mono.len());
+    for &x in &mono {
+        l150 += lp150 * (x - l150);
+        l200 += lp200 * (x - l200);
+        l3k += lp3k * (x - l3k);
+        bass_sig.push(l150);
+        mid_sig.push(l3k - l200);
+        high_sig.push(x - l3k);
+    }
     let mut bar_energy = Vec::with_capacity(bars);
     let mut bar_bass = Vec::with_capacity(bars);
+    let mut bar_mid = Vec::with_capacity(bars);
+    let mut bar_high = Vec::with_capacity(bars);
     for b in 0..bars {
         let s = ((first_beat + b as f64 * bar_sec) * sr as f64) as usize;
         let e = (((first_beat + (b + 1) as f64 * bar_sec) * sr as f64) as usize).min(mono.len());
-        bar_energy.push(rms(&mono[s.min(e)..e]));
-        bar_bass.push(rms(&bass_sig[s.min(e)..e]));
+        let (s, e) = (s.min(e), e);
+        bar_energy.push(rms(&mono[s..e]));
+        bar_bass.push(rms(&bass_sig[s..e]));
+        bar_mid.push(rms(&mid_sig[s..e]));
+        bar_high.push(rms(&high_sig[s..e]));
     }
     normalize(&mut bar_energy);
     normalize(&mut bar_bass);
+    normalize(&mut bar_mid);
+    normalize(&mut bar_high);
+
+    // ---- loudness (EBU R128) + sample peak for gain matching
+    let peak = mono.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let peak_db = 20.0 * peak.max(1e-6).log10();
+    let lufs = ebur128::EbuR128::new(2, sr, ebur128::Mode::I)
+        .ok()
+        .and_then(|mut e| {
+            e.add_frames_f32(stereo).ok()?;
+            e.loudness_global().ok()
+        })
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > -60.0)
+        .unwrap_or(0.0);
+
+    let (grid_fit, bpm_stability) = native_grid_fit(&env, fps, first_beat, t0, beat_sec, &bar_bass, &bar_energy);
 
     let sections = detect_sections(&bar_energy, &bar_bass);
     let mix_in_bar = 0;
     let mix_out_bar = pick_mix_out(&sections, bars);
+    let phrase_anchor = phrase_anchor_of(&bar_energy, &bar_bass);
 
     // ---- waveform + brightness
     let wf = waveform(&mono, sr);
@@ -222,10 +301,154 @@ pub fn analyze_with_grid(stereo: &[f32], sr: u32, bpm: f64, first_beat: f64, key
             loudness_db,
             grid_orig: None,
             phrase_group: Vec::new(),
+            bar_mid,
+            bar_high,
+            lufs,
+            peak_db,
+            bpm_stability,
+            grid_fit,
+            phrase_anchor,
+            beats: Vec::new(),
+            downbeats: Vec::new(),
         },
         wf,
     )
     .with_structure(stereo, sr)
+}
+
+/// Tempo half/double fold into the analysis BPM range.
+pub fn fold_bpm(mut bpm: f64) -> f64 {
+    let (min, max) = bpm_range();
+    if !(bpm.is_finite() && bpm > 0.0) {
+        return bpm;
+    }
+    while bpm < min {
+        bpm *= 2.0;
+    }
+    while bpm > max && bpm * 0.5 >= min {
+        bpm *= 0.5;
+    }
+    bpm
+}
+
+/// Analysis using beat + downbeat timestamps from an external tracker (Beat This!):
+/// key is detected here, the grid comes from the tracker's tempo and first downbeat, and
+/// grid reliability comes from how tightly the beats sit on a constant grid.
+pub fn analyze_with_beats(stereo: &[f32], sr: u32, bpm: f64, first_beat: f64, beats: &[f32], downbeats: &[f32]) -> (Analysis, Waveform) {
+    let mono: Vec<f32> = stereo.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+    let d = ((sr as f64 / 11025.0).round() as usize).max(1);
+    let asr = sr as f64 / d as f64;
+    let ds: Vec<f32> = mono.chunks(d).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    let (key, camelot) = detect_key(&ds, asr);
+    let (mut a, wf) = analyze_with_grid(stereo, sr, bpm, first_beat, key, camelot);
+    a.beats = beats.to_vec();
+    a.downbeats = downbeats.to_vec();
+    let (stability, fit) = beat_grid_stats(beats);
+    a.bpm_stability = stability;
+    a.grid_fit = fit;
+    a.phrase_anchor = phrase_anchor_of(&a.bar_energy, &a.bar_bass);
+    (a, wf)
+}
+
+/// How steady a list of beat times is: constant-tempo line fit residual (in beats) and
+/// early-vs-late tempo drift. Returns (stability, 0..1 grid fit).
+pub fn beat_grid_stats(beats: &[f32]) -> (BpmStability, f32) {
+    let t: Vec<f64> = beats.iter().map(|&b| b as f64).filter(|b| b.is_finite()).collect();
+    if t.len() < 12 {
+        return (BpmStability::Unknown, 0.0);
+    }
+    let iv: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).filter(|d| (0.1..3.0).contains(d)).collect();
+    if iv.len() < 8 {
+        return (BpmStability::Unknown, 0.0);
+    }
+    let med = median(&iv);
+    if med <= 0.0 {
+        return (BpmStability::Unknown, 0.0);
+    }
+    // least-squares line through the beat times: residual RMS in beat units
+    let n = t.len() as f64;
+    let (mk, mt) = ((n - 1.0) / 2.0, t.iter().sum::<f64>() / n);
+    let (mut skk, mut skt) = (0.0, 0.0);
+    for (k, &tk) in t.iter().enumerate() {
+        skk += (k as f64 - mk).powi(2);
+        skt += (k as f64 - mk) * (tk - mt);
+    }
+    let slope = if skk > 0.0 { skt / skk } else { med };
+    if slope <= 0.0 {
+        return (BpmStability::Unknown, 0.0);
+    }
+    let rms_s = (t.iter().enumerate().map(|(k, &tk)| (tk - (mt + slope * (k as f64 - mk))).powi(2)).sum::<f64>() / n).sqrt();
+    let rms_beats = rms_s / slope;
+    // tempo drift: median interval in the first third vs the last third
+    let third = (iv.len() / 3).max(1);
+    let early = median(&iv[..third]);
+    let late = median(&iv[iv.len() - third..]);
+    let drift = (late - early).abs() / med;
+    let fit = (1.0 - rms_beats / 0.12).clamp(0.0, 1.0) as f32;
+    let stability = if rms_beats > 0.07 || drift > 0.015 { BpmStability::Drifting } else { BpmStability::Quantized };
+    (stability, fit)
+}
+
+fn median(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = s.len();
+    if n % 2 == 0 {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    } else {
+        s[n / 2]
+    }
+}
+
+/// Constant-grid fit from the onset envelope, measured only on beat-bearing bars (top half
+/// of `bar_bass`) so beatless breakdowns and intros don't count as drift.
+fn native_grid_fit(env: &[f32], fps: f64, first_beat: f64, t0: f64, beat_sec: f64, bar_bass: &[f32], bar_energy: &[f32]) -> (f32, BpmStability) {
+    let bars = bar_bass.len().min(bar_energy.len());
+    if bars < 8 || env.len() < 8 {
+        return (0.0, BpmStability::Unknown);
+    }
+    let mut sorted = bar_bass.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let thr = sorted[bars / 2];
+    let period = fps * beat_sec;
+    if period <= 1.0 {
+        return (0.0, BpmStability::Unknown);
+    }
+    let bar_frames = period * 4.0;
+    let mut phases: Vec<f64> = Vec::new();
+    for b in 0..bars {
+        if bar_bass[b] < thr || bar_bass[b] <= 1e-4 {
+            continue;
+        }
+        let start = (first_beat + b as f64 * 4.0 * beat_sec - t0) * fps;
+        let end = start + bar_frames;
+        if start < 0.0 || end > env.len() as f64 {
+            continue;
+        }
+        let mut best = (0.0f64, f32::MIN);
+        for k in 0..12 {
+            let ph = period * k as f64 / 12.0;
+            let sc = grid_contrast(env, start, end, period, ph);
+            if sc > best.1 {
+                best = (ph, sc);
+            }
+        }
+        if best.1 > 0.0 {
+            phases.push(best.0 / period * std::f64::consts::TAU);
+        }
+    }
+    if phases.len() < 8 {
+        return (0.0, BpmStability::Unknown);
+    }
+    let (sx, sy) = phases.iter().fold((0.0f64, 0.0f64), |(sx, sy), p| (sx + p.cos(), sy + p.sin()));
+    let r = ((sx * sx + sy * sy).sqrt() / phases.len() as f64) as f32;
+    let fit = r.clamp(0.0, 1.0);
+    let std_beats = if r > 0.001 { (-2.0 * (r as f64).ln()).sqrt() / std::f64::consts::TAU } else { 0.5 };
+    let stability = if std_beats > 0.08 { BpmStability::Drifting } else { BpmStability::Quantized };
+    (fit, stability)
 }
 
 trait WithStructure {
@@ -605,6 +828,129 @@ fn pearson(a: &[f64], b: &[f64]) -> f64 {
     num / (da.sqrt() * db.sqrt() + 1e-12)
 }
 
+/// Bar-resolution drop onsets: bars where low end + overall energy jump up from a
+/// quieter stretch and hold (not tied to the 8-bar section blocks, so odd intro lengths
+/// are found). A track that starts at full energy has no onset — phrase anchor 0.
+pub fn drop_onsets(a: &Analysis) -> Vec<usize> {
+    let n = a.bar_energy.len().min(a.bar_bass.len());
+    if n < 4 {
+        return Vec::new();
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for b in 1..n {
+        if a.bar_bass[b] < 0.55 || a.bar_energy[b] < 0.5 {
+            continue;
+        }
+        let lo = b.saturating_sub(4);
+        let k = (b - lo) as f32;
+        let prev_bass = a.bar_bass[lo..b].iter().sum::<f32>() / k;
+        let prev_en = a.bar_energy[lo..b].iter().sum::<f32>() / k;
+        let jumps = a.bar_bass[b] >= prev_bass + 0.15 && a.bar_energy[b] >= prev_en + 0.08;
+        // need at least one following bar and it/they must stay up (no vacuous pass at the end)
+        let holds = b + 1 < n && (b + 1..n.min(b + 4)).all(|j| a.bar_bass[j] >= 0.45 || a.bar_energy[j] >= 0.45);
+        if jumps && holds && out.last().is_none_or(|&p| b - p >= 8) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Buildups: (start_bar, drop_bar) pairs. Anchored backward from each drop onset: a
+/// low-energy trough (bass usually cut) followed by 4–8 bars where the highs or the
+/// overall energy climb into the drop. A plain verse→chorus lift has no trough and no
+/// setup, so it isn't a buildup.
+pub fn buildups(a: &Analysis) -> Vec<(usize, usize)> {
+    let n = a.bar_energy.len().min(a.bar_bass.len());
+    let highs = &a.bar_high;
+    let mut out = Vec::new();
+    for d in drop_onsets(a) {
+        if d < 4 {
+            continue;
+        }
+        let from = d.saturating_sub(8);
+        // earliest bar in the 4–8 bars before the drop that sits in a real trough
+        let start = (from..=d.saturating_sub(4)).find(|&s| {
+            let bass = a.bar_bass[s];
+            let energy = a.bar_energy[s];
+            (bass < 0.45 * a.bar_bass[d].max(0.01) && energy < 0.85) || (bass < 0.3 && energy < 0.7)
+        });
+        let Some(s) = start else { continue };
+        if d - s < 3 || d - s > 8 {
+            continue;
+        }
+        let e0 = a.bar_energy[s..d].iter().take(2).sum::<f32>() / 2.0;
+        let e1 = a.bar_energy[d - 1];
+        let rise_energy = e1 >= e0 + 0.05 || a.bar_energy[d - 2] >= e0 + 0.05;
+        let rise_high = if highs.len() >= n && n > 0 {
+            let h0 = highs[s..d].iter().take(2).sum::<f32>() / 2.0;
+            highs[d - 1] >= h0 + 0.04
+        } else {
+            false
+        };
+        // the drop itself is a bass/energy jump from the trough
+        if (rise_energy || rise_high) && a.bar_bass[d] >= a.bar_bass[d - 1] + 0.1 {
+            out.push((s, d));
+        }
+    }
+    out
+}
+
+/// Drop-anchored phrase phase (0..7): phrase boundaries are `anchor + 8k`. 0 when the
+/// track has no clear drop onset.
+pub fn phrase_anchor_of(bar_energy: &[f32], bar_bass: &[f32]) -> u8 {
+    let probe = Analysis {
+        bpm: 120.0,
+        first_beat: 0.0,
+        duration: 0.0,
+        key: String::new(),
+        camelot: String::new(),
+        bars: bar_energy.len().min(bar_bass.len()),
+        bar_energy: bar_energy.to_vec(),
+        bar_bass: bar_bass.to_vec(),
+        sections: Vec::new(),
+        mix_in_bar: 0,
+        mix_out_bar: 0,
+        energy: 5.0,
+        brightness: 0.5,
+        loudness_db: -10.0,
+        grid_orig: None,
+        phrase_group: Vec::new(),
+        bar_mid: Vec::new(),
+        bar_high: Vec::new(),
+        lufs: 0.0,
+        peak_db: 0.0,
+        bpm_stability: BpmStability::Unknown,
+        grid_fit: 0.0,
+        phrase_anchor: 0,
+        beats: Vec::new(),
+        downbeats: Vec::new(),
+    };
+    (drop_onsets(&probe).first().map(|d| d % 8).unwrap_or(0)) as u8
+}
+
+/// Loudness-match trim (linear gain) for deck load: lift quiet tracks toward TARGET_LUFS
+/// but never past -1 dBFS sample peak, so dynamic acoustic/vinyl tracks don't clip.
+/// Old rows without LUFS fall back to the RMS level; silent/unknown rows stay at 1.0.
+pub fn trim_gain(a: &Analysis) -> f32 {
+    const TARGET_LUFS: f32 = -14.0;
+    const HEADROOM_DB: f32 = -1.0;
+    let has_lufs = a.lufs.is_finite() && a.lufs > -60.0 && a.lufs < 0.0;
+    let gain_db = if has_lufs {
+        // peak_db is measured whenever lufs is (0.0 = full scale, not "unmeasured" here)
+        let peak = if a.peak_db.is_finite() { a.peak_db.clamp(-60.0, 0.0) } else { 0.0 };
+        (TARGET_LUFS - a.lufs).min(HEADROOM_DB - peak)
+    } else if a.loudness_db < -0.5 {
+        // legacy row without LUFS/peak: level-match on RMS, only clamp headroom when a peak
+        // was actually measured (otherwise no -1 dB floor is invented)
+        let headroom = if a.peak_db < -0.01 && a.peak_db > -60.0 { HEADROOM_DB - a.peak_db } else { 0.0 };
+        (TARGET_LUFS + 3.0 - a.loudness_db).min(headroom)
+    } else {
+        return 1.0;
+    };
+    let gain_db = gain_db.clamp(-12.0, 6.0);
+    10f32.powf(gain_db / 20.0)
+}
+
 /// Group bars into 8-bar phrases; phrases with strong bass are "drop", others are
 /// intro / breakdown / outro depending on position.
 fn detect_sections(energy: &[f32], bass: &[f32]) -> Vec<Section> {
@@ -804,6 +1150,15 @@ mod regrid_tests {
             loudness_db: -8.0,
             grid_orig: None,
             phrase_group: Vec::new(),
+            bar_mid: Vec::new(),
+            bar_high: Vec::new(),
+            lufs: 0.0,
+            peak_db: 0.0,
+            bpm_stability: BpmStability::Unknown,
+            grid_fit: 0.0,
+            phrase_anchor: 0,
+            beats: Vec::new(),
+            downbeats: Vec::new(),
         };
         // analysed at half tempo by mistake → double it
         regrid(&mut a, 64.0, 0.1);
@@ -813,6 +1168,146 @@ mod regrid_tests {
         regrid(&mut a, 128.0, 0.1);
         assert_eq!(a.bars, 128);
         assert_eq!(a.sections.iter().find(|s| s.kind == "drop").map(|s| s.start_bar), Some(32));
+    }
+
+    fn probe(bar_energy: Vec<f32>, bar_bass: Vec<f32>) -> Analysis {
+        Analysis {
+            bpm: 128.0,
+            first_beat: 0.0,
+            duration: bar_energy.len() as f64 * 240.0 / 128.0,
+            key: String::new(),
+            camelot: String::new(),
+            bars: bar_energy.len(),
+            bar_energy,
+            bar_bass,
+            sections: vec![],
+            mix_in_bar: 0,
+            mix_out_bar: 0,
+            energy: 5.0,
+            brightness: 0.3,
+            loudness_db: -8.0,
+            grid_orig: None,
+            phrase_group: vec![],
+            bar_mid: vec![],
+            bar_high: vec![],
+            lufs: 0.0,
+            peak_db: 0.0,
+            bpm_stability: BpmStability::Unknown,
+            grid_fit: 0.0,
+            phrase_anchor: 0,
+            beats: vec![],
+            downbeats: vec![],
+        }
+    }
+
+    #[test]
+    fn a_drop_after_a_12_bar_intro_sets_the_phrase_anchor() {
+        let mut e = vec![0.3f32; 24];
+        let mut b = vec![0.1f32; 24];
+        for i in 12..24 {
+            e[i] = 0.9;
+            b[i] = 0.9;
+        }
+        let a = probe(e, b);
+        assert_eq!(drop_onsets(&a), vec![12], "bar-resolution drop onset, not the 8-bar section grid");
+        assert_eq!(phrase_anchor_of(&a.bar_energy, &a.bar_bass), 4);
+        assert_eq!(phrase_anchor_of(&vec![0.9; 16], &vec![0.9; 16]), 0, "no drop => anchor 0");
+    }
+
+    #[test]
+    fn a_buildup_is_anchored_backward_from_a_drop() {
+        let mut e = vec![0.3f32; 32];
+        let mut b = vec![0.2f32; 32];
+        let mut h = vec![0.2f32; 32];
+        for i in 16..32 {
+            e[i] = 0.9;
+            b[i] = 0.9;
+            h[i] = 0.8;
+        }
+        for i in 12..16 {
+            h[i] = 0.3 + 0.1 * (i - 12) as f32;
+            e[i] = 0.35 + 0.05 * (i - 12) as f32;
+        }
+        let mut a = probe(e, b);
+        a.bar_high = h;
+        assert_eq!(drop_onsets(&a), vec![16]);
+        let bu = buildups(&a);
+        assert_eq!(bu.len(), 1);
+        let (s, d) = bu[0];
+        assert_eq!(d, 16);
+        assert!((8..=12).contains(&s), "buildup start {s}");
+        // a drop with no rising highs / energy before it is not a buildup
+        let mut flat_h = vec![0.2f32; 32];
+        flat_h[16..].fill(0.2);
+        let mut b2 = vec![0.2f32; 32];
+        let mut e2 = vec![0.3f32; 32];
+        for i in 16..32 {
+            e2[i] = 0.9;
+            b2[i] = 0.9;
+        }
+        let mut a2 = probe(e2, b2);
+        a2.bar_high = flat_h;
+        assert!(buildups(&a2).is_empty());
+    }
+
+    #[test]
+    fn beat_grid_stats_separates_steady_from_drifting_beats() {
+        let steady: Vec<f32> = (0..200).map(|k| 0.5 * k as f32 + if k % 2 == 0 { 0.004 } else { -0.004 }).collect();
+        let (st, fit) = beat_grid_stats(&steady);
+        assert_eq!(st, BpmStability::Quantized);
+        assert!(fit > 0.8, "fit {fit}");
+        let mut t = 0.0f32;
+        let mut drifting = Vec::new();
+        for k in 0..200 {
+            t += 0.5 * (1.0 - 0.0009 * k as f32);
+            drifting.push(t);
+        }
+        let (st2, fit2) = beat_grid_stats(&drifting);
+        assert_eq!(st2, BpmStability::Drifting);
+        assert!(fit2 < 0.5, "fit {fit2}");
+        assert_eq!(beat_grid_stats(&[0.0, 0.5]), (BpmStability::Unknown, 0.0));
+    }
+
+    #[test]
+    fn trim_gain_never_clips_a_quiet_dynamic_track() {
+        let mut a = probe(vec![0.5; 8], vec![0.5; 8]);
+        a.lufs = -20.0;
+        a.peak_db = -1.0;
+        assert!((trim_gain(&a) - 1.0).abs() < 1e-4, "peak headroom blocks the +6 dB lift");
+        a.lufs = -8.0;
+        a.peak_db = -0.2;
+        let db = 20.0 * trim_gain(&a).log10();
+        assert!((db - (-6.0)).abs() < 0.05, "db {db}");
+        a.lufs = 0.0;
+        a.loudness_db = 0.0;
+        assert_eq!(trim_gain(&a), 1.0);
+    }
+
+    #[test]
+    fn analysis_stores_lufs_peak_and_three_band_bars() {
+        let sr = 22050u32;
+        let secs = 30.0;
+        let n = (sr as f64 * secs) as usize;
+        // 128 BPM four-on-the-floor click track with a loud scene: 0.5 s beats
+        let mut s = vec![0.0f32; n * 2];
+        for k in 0..n {
+            let t = k as f64 / sr as f64;
+            let beat = (t / 0.5) % 1.0;
+            let v = if beat < 0.04 { (0.8 * (1.0 - beat / 0.04)) as f32 } else { 0.0 };
+            s[2 * k] = v * 0.4;
+            s[2 * k + 1] = v * 0.4;
+        }
+        let (a, _wf) = analyze(&s, sr);
+        assert!(a.bars >= 12, "bars {}", a.bars);
+        assert!(a.lufs < 0.0 && a.lufs > -60.0, "lufs {}", a.lufs);
+        assert!(a.peak_db > -20.0 && a.peak_db < 0.0, "peak {}", a.peak_db);
+        assert_eq!(a.bar_mid.len(), a.bars);
+        assert_eq!(a.bar_high.len(), a.bars);
+        // 3-band bars are track-normalized to 0..1 (98th percentile = 1.0), so S_spec = 1 - min(mid)
+        // actually separates dense midrange clashes from sparse sections
+        assert!(a.bar_mid.iter().all(|v| *v <= 1.0 + 1e-6 && *v >= 0.0), "bar_mid must stay in 0..1");
+        assert!(a.bar_mid.iter().cloned().fold(0.0f32, f32::max) > 0.9, "bar_mid is normalized to the track's 98th percentile");
+        assert!(a.bar_high.iter().all(|v| *v <= 1.0 + 1e-6 && *v >= 0.0));
     }
 }
 

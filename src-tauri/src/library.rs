@@ -581,6 +581,17 @@ impl Library {
         Ok(self.conn.lock().execute("UPDATE tracks SET status='pending' WHERE status IN ('ok','error')", [])?)
     }
 
+    /// One-time upgrade for rows analysed before v1.2 (their analysis JSON has no
+    /// `bpm_stability` field): queue them for background re-analysis so profiles, gates,
+    /// 250 ms vocal masks and loudness trim apply to the whole library without needing a
+    /// manual "Re-analyze all". Stem rows are skipped (rebuilt from their source).
+    pub fn queue_outdated_analyses(&self) -> Result<usize> {
+        Ok(self.conn.lock().execute(
+            "UPDATE tracks SET status='pending' WHERE status='ok' AND path NOT LIKE 'stem://%' AND (analysis IS NULL OR analysis NOT LIKE '%\"bpm_stability\"%')",
+            [],
+        )?)
+    }
+
     pub fn set_bpm(&self, id: i64, bpm: f64) -> Result<()> {
         if let Some(a) = self.analysis(id) {
             self.set_grid(id, bpm, a.first_beat)?;
@@ -624,11 +635,26 @@ impl Library {
                 let (a, wf) = crate::stems::analyze(self, path, &d)?;
                 return Ok((a, wf.to_bytes()));
             }
-            let (mut a, wf) = analysis::analyze(&d.samples, d.sample_rate);
+            let (mut a, wf) = match crate::beats::detect(&d.samples, d.sample_rate) {
+                Some(g) => analysis::analyze_with_beats(&d.samples, d.sample_rate, g.bpm, g.first_beat, &g.beats, &g.downbeats),
+                None => analysis::analyze(&d.samples, d.sample_rate),
+            };
             let bpm = a.bpm;
             correct_tempo_for_genre(&mut a, hint);
             if a.bpm != bpm {
+                // the genre fix moved the grid: the tracker's beats no longer line up
+                a.beats.clear();
+                a.downbeats.clear();
+                a.bpm_stability = analysis::BpmStability::Unknown;
+                a.grid_fit = 0.0;
+                a.phrase_anchor = analysis::phrase_anchor_of(&a.bar_energy, &a.bar_bass);
                 a.phrase_group = analysis::phrase_structure(&a, &d.samples, d.sample_rate);
+            }
+            // preserve a beat grid the listener edited by hand on an older row
+            if let Some(old) = self.analysis(id) {
+                if keep_hand_grid(&mut a, &old) {
+                    a.phrase_group = analysis::phrase_structure(&a, &d.samples, d.sample_rate);
+                }
             }
             Ok((a, wf.to_bytes()))
         })();
@@ -699,6 +725,18 @@ impl Library {
             });
         }
     }
+}
+
+/// Preserve a hand-edited beat grid when re-analysing an older row: if the previous analysis
+/// carries `grid_orig` (set whenever a grid was edited), move the fresh analysis onto the
+/// saved (bpm, first_beat) instead of overwriting the edit. Returns true if the grid was
+/// replaced (phrase_group was cleared and needs recomputing).
+fn keep_hand_grid(a: &mut Analysis, old: &Analysis) -> bool {
+    if old.grid_orig.is_none() {
+        return false;
+    }
+    crate::analysis::regrid(a, old.bpm, old.first_beat);
+    true
 }
 
 /// Some analysed tracks may lack their song structure (set at startup and after grid edits).
@@ -813,5 +851,77 @@ mod downloads_tests {
         assert!(!is_downloads_folder_in(Path::new("Users/test/Music"), home));
         assert!(!is_downloads_folder_in(Path::new("Users/test/Music/Downloads"), home));
         assert!(!is_downloads_folder_in(Path::new("Users/other/Downloads"), home));
+    }
+}
+
+#[cfg(test)]
+mod backfill_tests {
+    use super::*;
+
+    fn analysis(bpm: f64, first_beat: f64, grid_orig: Option<[f64; 2]>) -> Analysis {
+        Analysis {
+            bpm,
+            first_beat,
+            duration: 30.0,
+            key: "Am".into(),
+            camelot: "8A".into(),
+            bars: 16,
+            bar_energy: vec![0.5; 16],
+            bar_bass: vec![0.5; 16],
+            sections: vec![],
+            mix_in_bar: 0,
+            mix_out_bar: 8,
+            energy: 5.0,
+            brightness: 0.3,
+            loudness_db: -9.0,
+            grid_orig,
+            phrase_group: vec![],
+            bar_mid: vec![],
+            bar_high: vec![],
+            lufs: -9.0,
+            peak_db: -1.0,
+            bpm_stability: crate::analysis::BpmStability::Unknown,
+            grid_fit: 0.0,
+            phrase_anchor: 0,
+            beats: vec![],
+            downbeats: vec![],
+        }
+    }
+
+    #[test]
+    fn backfill_preserves_hand_edited_grids_and_queues_only_legacy_ok_rows() {
+        let old = analysis(128.0, 0.12, Some([140.0, 0.3]));
+        let mut fresh = analysis(140.0, 0.3, None);
+        assert!(keep_hand_grid(&mut fresh, &old));
+        assert_eq!((fresh.bpm, fresh.first_beat), (128.0, 0.12), "hand-edited grid restored");
+        assert_eq!(fresh.grid_orig, Some([140.0, 0.3]), "new auto grid kept for Reset");
+        assert_eq!(fresh.lufs, -9.0, "new analysis fields survive the regrid");
+        let plain = analysis(130.0, 0.2, None);
+        let mut fresh2 = analysis(140.0, 0.3, None);
+        assert!(!keep_hand_grid(&mut fresh2, &plain));
+        assert_eq!((fresh2.bpm, fresh2.first_beat, fresh2.grid_orig), (140.0, 0.3, None));
+
+        let p = std::env::temp_dir().join(format!("waddle-backfill-test-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let lib = Library::open(&p).unwrap();
+        {
+            let c = lib.conn.lock();
+            c.execute("INSERT INTO tracks (path, status, analysis) VALUES (?1,'ok',?2)", params!["a.mp3", r#"{"bpm":128.0}"#]).unwrap();
+            c.execute("INSERT INTO tracks (path, status, analysis) VALUES (?1,'ok',?2)", params!["b.mp3", r#"{"bpm":128.0,"bpm_stability":"quantized"}"#]).unwrap();
+            c.execute("INSERT INTO tracks (path, status, analysis) VALUES (?1,'ok',?2)", params!["stem://1/vocals?bpm=0&semi=0", r#"{"bpm":128.0}"#]).unwrap();
+            c.execute("INSERT INTO tracks (path, status, analysis) VALUES (?1,'error',?2)", params!["err.mp3", r#"{"bpm":128.0}"#]).unwrap();
+        }
+        let n = lib.queue_outdated_analyses().unwrap();
+        assert_eq!(n, 1, "only the ok, non-stem legacy row is queued");
+        let c = lib.conn.lock();
+        let status = |path: &str| c.query_row("SELECT status FROM tracks WHERE path=?1", [path], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(status("a.mp3"), "pending");
+        assert_eq!(status("b.mp3"), "ok");
+        assert_eq!(status("stem://1/vocals?bpm=0&semi=0"), "ok");
+        assert_eq!(status("err.mp3"), "error");
+        drop(c);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", p.display()));
     }
 }

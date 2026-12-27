@@ -5278,6 +5278,13 @@ input[type="range"] {
   font-size: 11px;
   color: var(--dim);
 }
+.rec-menu .rec-note {
+  max-width: 250px;
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dim);
+}
 .rec-btn .rec-kind {
   font-size: 9.5px;
   letter-spacing: 0.08em;

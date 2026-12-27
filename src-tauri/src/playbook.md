@@ -62,3 +62,12 @@ Vary it: don't use the same transition style 3 times in a row. Save cuts, brakes
 - Cutting off a hook or chorus mid-line.
 - Five tracks at the same energy in a row.
 - Ignoring what the listener asked for: their brief wins over this playbook.
+
+## 5. Style families & guardrails
+- **Hypnotic Blend** -> `blend` (house/techno, 16-24 bars) or `bass_swap` (DnB/fast). Long quantized blend, bass swap.
+- **Quick-Cut** -> `cut` / `echo_out`: short, right after a hook/drop, for mainstage/pop/high-energy moments.
+- **Open-Format Bridge** -> `echo_out` / `brake`: half/double-time or a clean wash-out across tempo gaps and genre jumps.
+- **Selector** -> `selector`: plays both songs in full; Deck B enters at full level while Deck A's tail fades (~2.5 s). Use for soul, jazz, funk, ambient, vinyl, or whenever beat-matching doesn't fit.
+- **Performance / Drop-Swap** -> `drop_swap`: Deck A is cut on its drop downbeat (the end of its buildup) and Deck B lands on its own drop downbeat. Synced up to ±8%, otherwise a clean unsynced hard cut.
+- `blend`/`bass_swap`/`filter_sweep` work up to ±8% tempo gap; 5-8% is allowed with a soft score penalty, above 8% the app routes to `echo_out`. `drop_swap` is a hard cut: synced within ±8%, otherwise a clean unsynced cut (no overlap to drift). Sudden energy jumps and peak-time cuts are deliberately never blocked.
+- Hard guardrails auto-correct unsafe plans and report a `gates` list on the resolved plan: a drifting tempo grid routes beat-matched styles to `selector` (full play, no beat-match — no tempo-synced echo wash on organic/live tracks); a confirmed vocal clash (>2 bars, when both vocal maps are known) routes to echo_out; overlapping styles (blend/bass_swap/filter_sweep/custom) may never keep both lows up together; a very early mix-out (<8 bars) only adds a soft `play_floor` note; drop_swap needs a drop on both tracks. Read the gates and adjust instead of repeating the same plan.

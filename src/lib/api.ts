@@ -118,6 +118,7 @@ export type Settings = {
     sync_range_pct: number;
     tempo_slider_pct: number;
     default_style: string;
+    style_family?: string;
     quantize: boolean;
     limiter: boolean;
     cue_mix: number;
@@ -181,6 +182,8 @@ export type ResolvedPlan = {
   incoming_rate: number;
   tempo_synced: boolean;
   warnings: string[];
+  /** Guardrail notes / auto-corrections from resolve (tempo, drifting, vocal, low_eq, …). */
+  gates?: { gate: string; detail: string; fallback: string; auto_corrected: boolean }[];
 };
 
 export type ArmedInfo = {
@@ -449,6 +452,8 @@ export const api = {
   undoAudioSwitch: () => invoke<void>("undo_audio_switch"),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<AudioInfo | null>("save_settings", { settings }),
+  /** Set the set-level style family preference and re-plan queued transitions (returns re-planned count). */
+  setStyleFamily: (family: string) => invoke<number>("set_style_family", { family }),
   listAudioDevices: () => invoke<DeviceInfo[]>("list_audio_devices"),
   reanalyzeAll: () => invoke<number>("reanalyze_all"),
   trackProblem: (id: number) => invoke<string | null>("track_problem", { id }),

@@ -289,6 +289,8 @@ export const QUICK_KINDS: [string, string, string][] = [
   ["echo_out", "Echo out", "The old song echoes out, the new one drops in"],
   ["brake", "Brake", "Vinyl stop, straight into the new drop"],
   ["cut", "Cut", "Hard cut on the phrase, into the new drop"],
+  ["drop_swap", "Drop swap", "Hard cut on this drop downbeat into the other track's drop"],
+  ["selector", "Selector", "Play both songs in full: the new one enters at full gain while the old one's tail fades (~2.5 s)"],
 ];
 
 const useQuickKind = create<{ kind: string; set: (k: string) => void }>((set) => ({

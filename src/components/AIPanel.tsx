@@ -146,6 +146,27 @@ export function AIPanel() {
   const byId = useStore((s) => s.byId);
   const setShowConnect = useStore((s) => s.setShowConnect);
   const [text, setText] = useState("");
+  const [family, setFamily] = useState(() => localStorage.getItem("waddle.styleFamily") ?? "auto");
+  useEffect(() => {
+    api
+      .getSettings()
+      .then((s) => {
+        const f = s?.mixing?.style_family;
+        if (f) {
+          setFamily(f);
+          localStorage.setItem("waddle.styleFamily", f);
+        }
+      })
+      .catch(() => {});
+  }, []);
+  const changeFamily = (v: string) => {
+    setFamily(v);
+    localStorage.setItem("waddle.styleFamily", v);
+    api
+      .setStyleFamily(v)
+      .then((n) => toast(n > 0 ? `Style set — re-planned ${n} queued track${n === 1 ? "" : "s"}` : "Style set for the next set"))
+      .catch((e) => toast(String(e)));
+  };
   const [mine, setMine] = useState<string[]>(() => {
     try {
       const v = JSON.parse(localStorage.getItem("waddle.quick") ?? "[]");
@@ -298,6 +319,20 @@ export function AIPanel() {
               <Icon name="next" size={13} /> <span>Mix now</span>
             </button>
           )}
+          <select
+            className="hbtn style-family"
+            title="Set style preference — re-plans queued transitions (the armed mix keeps playing)"
+            aria-label="Set style preference"
+            value={family}
+            onChange={(e) => changeFamily(e.target.value)}
+            style={{ padding: "0 6px", height: 28 }}
+          >
+            <option value="auto">Auto</option>
+            <option value="hypnotic">Hypnotic Blend</option>
+            <option value="quick_cut">Quick-Cut</option>
+            <option value="open_format">Open-Format</option>
+            <option value="selector">Selector</option>
+          </select>
           <button className="hbtn" title="Clear queue and start fresh (plans, brief and played history reset; current song keeps playing)" aria-label="Clear queue and start fresh" onClick={() => api.queueFresh().then(() => toast("Fresh start — queue cleared")).catch((e) => toast(String(e)))}>
             <Icon name="trash" size={13} /> <span>Fresh</span>
           </button>

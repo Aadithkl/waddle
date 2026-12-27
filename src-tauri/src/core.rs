@@ -86,6 +86,59 @@ impl Core {
         self.dj.lock().vocal_bars.insert(id, v);
     }
 
+    /// What is known about a track's singing per bar: separated vocal levels first, then
+    /// ready lyrics line spans, else Unknown (gates then warn instead of vetoing).
+    pub fn vocal_state(&self, id: i64) -> automix::VocalState {
+        // 1. separated stems: 250 ms vocal spans (computed + cached from vocals.flac once)
+        if let (Some(t), Some(a)) = (self.lib.track(id), self.lib.analysis(id)) {
+            if crate::stems::is_separated(id) {
+                let cached = self.dj.lock().vocal_spans.get(&id).cloned();
+                let spans = cached.or_else(|| {
+                    let sp = crate::stems::vocal_spans(id, &t.path)?;
+                    self.dj.lock().vocal_spans.insert(id, sp.clone());
+                    Some(sp)
+                });
+                if let Some(sp) = spans {
+                    let st = sp.bar_state(a.first_beat, a.bpm, a.bars);
+                    if st.is_known() {
+                        return st;
+                    }
+                }
+            }
+        }
+        // 2. older stem caches without spans: per-bar vocal loudness
+        if let Some(v) = self.vocal_levels(id) {
+            let st = automix::VocalState::from_levels(&v);
+            if st.is_known() {
+                return st;
+            }
+        }
+        if let (Some(a), Some(ly)) = (self.lib.analysis(id), crate::lyrics::get(id)) {
+            let bar = 240.0 / a.bpm.max(1.0);
+            let mut active = vec![false; a.bars];
+            let mut any = false;
+            for l in &ly.lines {
+                if l.text.trim().is_empty() {
+                    continue;
+                }
+                let s = (((l.s - a.first_beat) / bar).floor().max(0.0) as usize).min(a.bars);
+                let e = ((((l.e - a.first_beat) / bar).ceil().max(0.0) as usize).min(a.bars)).max(s);
+                for b in s..e {
+                    active[b] = true;
+                    any = true;
+                }
+            }
+            if any {
+                return automix::VocalState::from_active(active);
+            }
+        }
+        automix::VocalState::Unknown
+    }
+
+    pub fn gate_ctx(&self, from: i64, to: i64, human: bool) -> automix::GateCtx {
+        automix::GateCtx { vocal_from: self.vocal_state(from), vocal_to: self.vocal_state(to), human }
+    }
+
     /// Background: prepare the whole library one song at a time (newest imports first) —
     /// vocals / music, vocal levels, then lyrics — so every song gets a full song map.
     /// Songs on the decks and in the set are prepared first by the prefetchers.
@@ -126,9 +179,18 @@ impl Core {
                 let _ = crate::stems::ensure_separated(t.id);
                 return;
             }
-            if self.vocal_levels(t.id).is_none() {
+            let need_levels = self.vocal_levels(t.id).is_none();
+            let need_spans = crate::stems::vocal_spans_file(t.id, &t.path).is_none_or(|p| !p.exists());
+            if need_levels || need_spans {
                 if let (Ok((v, _)), Some(a)) = (crate::stems::parts(t.id), self.lib.analysis(t.id)) {
-                    self.save_vocal_levels(t.id, vocal_bar_levels(&v, &a));
+                    if need_levels {
+                        self.save_vocal_levels(t.id, vocal_bar_levels(&v, &a));
+                    }
+                    if need_spans {
+                        if let Some(sp) = crate::stems::save_vocal_spans(t.id, &t.path, &v.samples, v.sr) {
+                            self.dj.lock().vocal_spans.insert(t.id, sp);
+                        }
+                    }
                 }
             }
             if lyrics_on {
@@ -277,6 +339,8 @@ pub struct DjState {
     pub stem_sent: [Option<(i64, u64)>; 2],
     /// Vocal loudness per bar of separated tracks (for hook loops).
     pub vocal_bars: HashMap<i64, Vec<f32>>,
+    /// 250 ms vocal-activity spans of separated tracks (fine vocal masks for the gates).
+    pub vocal_spans: HashMap<i64, crate::stems::VocalSpans>,
     /// Library preparation: last check, and songs that are fully prepared.
     pub prepare_at: Option<Instant>,
     pub prepared: std::collections::HashSet<i64>,
@@ -290,6 +354,11 @@ pub struct DjState {
     pub stem_prefetch: Option<(i64, Instant)>,
     /// Working alongside a human DJ (see copilot.rs).
     pub copilot: crate::copilot::Copilot,
+    /// Last few transition styles that actually played (soft cooldown in scoring; cleared by
+    /// `clear_queue_fresh`).
+    pub recent_styles: Vec<automix::Style>,
+    /// Last few effective transition FX (explicit or compiled default; soft cooldown).
+    pub recent_fx: Vec<crate::fx::FxKind>,
 }
 
 pub struct Core {
@@ -527,10 +596,14 @@ impl Core {
                 let me = self.clone();
                 std::thread::spawn(move || match crate::stems::parts(tid) {
                     Ok((v, m)) => {
-                        if me.vocal_levels(tid).is_none() {
-                            if let Some(a) = me.lib.analysis(tid) {
+                        if let Some(a) = me.lib.analysis(tid) {
+                            if me.vocal_levels(tid).is_none() {
                                 me.save_vocal_levels(tid, vocal_bar_levels(&v, &a));
                             }
+                        }
+                        // precompute the 250 ms vocal mask so the planner never decodes FLAC on the hot path
+                        if let Some(sp) = crate::stems::save_vocal_spans(tid, &track.path, &v.samples, v.sr) {
+                            me.dj.lock().vocal_spans.insert(tid, sp);
                         }
                         me.engine.send(Cmd::SetStems { deck: i, track_id: tid, vocals: v, music: m, valid: vec![] });
                         if me.dj.lock().stem_want[i] == Some(tid) {
@@ -672,6 +745,13 @@ impl Core {
     }
 
     pub fn start_analysis(self: &Arc<Self>) {
+        // older library rows (analysed before v1.2) get the new fields in the background so
+        // gates, scoring, profiles and loudness trim apply to the whole library
+        if let Ok(n) = self.lib.queue_outdated_analyses() {
+            if n > 0 {
+                self.log("system", format!("Upgrading analysis for {n} older track(s) in the background (beat grid, loudness, 3-band profile)"));
+            }
+        }
         let me = self.clone();
         self.lib.ensure_workers(Arc::new(move || {
             me.refresh_counts();
@@ -683,7 +763,7 @@ impl Core {
         let track = self.lib.track(id).ok_or_else(|| anyhow!("no track {id}"))?;
         let a = self.lib.analysis(id).ok_or_else(|| anyhow!("track {id} is not analyzed yet"))?;
         let d = decode::load(&track.path)?;
-        let buf = TrackBuf { track_id: id, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: a.bpm, first_beat: a.first_beat };
+        let buf = TrackBuf { track_id: id, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: a.bpm, first_beat: a.first_beat, trim: crate::analysis::trim_gain(&a) };
         self.engine.send(Cmd::Load { deck, buf: Arc::new(buf), pos_sec });
         // whole-track region, so REPEAT loops it from the first downbeat to the last full bar
         let (start_sec, end_sec) = whole_track_region(&a);
@@ -1071,7 +1151,7 @@ impl Core {
         let track = self.lib.track(it.track_id).ok_or_else(|| anyhow!("track {} was removed", it.track_id))?;
         let a = self.analysis_of(it.track_id)?;
         let d = decode::load(&track.path)?;
-        let buf = Arc::new(TrackBuf { track_id: it.track_id, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: a.bpm, first_beat: a.first_beat });
+        let buf = Arc::new(TrackBuf { track_id: it.track_id, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: a.bpm, first_beat: a.first_beat, trim: crate::analysis::trim_gain(&a) });
         let bar = 240.0 / a.bpm;
         let (start_sec, end_sec, segment) = match (it.start_bar, it.end_bar) {
             (Some(s), Some(e)) => (a.first_beat + s * bar, a.first_beat + e * bar, true),
@@ -1236,7 +1316,8 @@ impl Core {
         // it comes in from where it's cued (or carries on): resolve the bass swap from there,
         // on a drop if one comes during the mix
         plan.mix_in_bar = Some(((td.pos - ta.first_beat) * ta.bpm / 240.0).max(0.0));
-        let mut r = automix::resolve(&plan, &fa, &ta, fd.bpm.max(1.0));
+        let gate = self.gate_ctx(ft, tt, true);
+        let mut r = automix::resolve_with(&plan, &fa, &ta, fd.bpm.max(1.0), &gate);
         if keep_in {
             r.incoming_rate = td.rate; // already beat-matched
             r.tempo_synced = true;
@@ -1457,7 +1538,7 @@ impl Core {
                 // at most 30 s: it's a sampler
                 let mut v = d.samples;
                 v.truncate(d.sample_rate as usize * 2 * 30);
-                Arc::new(TrackBuf { track_id: 0, samples: Arc::new(v), sr: d.sample_rate, bpm: 0.0, first_beat: 0.0 })
+                Arc::new(TrackBuf { track_id: 0, samples: Arc::new(v), sr: d.sample_rate, bpm: 0.0, first_beat: 0.0, trim: 1.0 })
             }
             Source::Slice { track_id, start_sec, beats } => {
                 let t = self.lib.track(*track_id).ok_or_else(|| anyhow!("that song is gone from the library"))?;
@@ -1468,7 +1549,7 @@ impl Core {
                 let s1 = ((start_sec + beats * 60.0 / a.bpm) * sr).round() as usize;
                 let s1 = s1.min(d.frames());
                 let v = d.samples[s0 * 2..s1 * 2].to_vec();
-                Arc::new(TrackBuf { track_id: 0, samples: Arc::new(v), sr: d.sample_rate, bpm: a.bpm, first_beat: 0.0 })
+                Arc::new(TrackBuf { track_id: 0, samples: Arc::new(v), sr: d.sample_rate, bpm: a.bpm, first_beat: 0.0, trim: 1.0 })
             }
         };
         self.engine.send(Cmd::SamplerSet { slot, buf: Some(buf), gain: s.gain, looped: s.looped, sync: s.sync });
@@ -1626,13 +1707,16 @@ impl Core {
             .collect();
         let job = Arc::new(crate::viz::Job::default());
         *self.video_job.lock() = Some((job.clone(), out.clone()));
+        let who = if by_ai { "dj" } else { "user" };
+        self.log("system", format!("Rendering the video to {} (takes roughly as long as the recording)…", out.display()));
+        let t0 = Instant::now();
         let res = crate::viz::render(&wav, &out, &samples, &cues, &job);
         *self.video_job.lock() = None;
-        let who = if by_ai { "dj" } else { "user" };
+        let took = t0.elapsed().as_secs_f64();
         match res {
             Ok(()) => {
                 let _ = std::fs::remove_file(&wav);
-                self.log(who, format!("Saved a video of the mix to {}", out.display()));
+                self.log(who, format!("Saved a video of the mix to {} (rendered in {took:.0} s)", out.display()));
                 Ok(out.display().to_string())
             }
             Err(e) => {
@@ -2082,14 +2166,17 @@ impl Core {
                 return Err(anyhow!("invalid automation param '{}'; use out|in . volume|eq_low|eq_mid|eq_high|filter|echo", l.param));
             }
         }
+        if plan.source.is_empty() {
+            plan.source = "ai".into();
+        }
         let from = self.analysis_of(plan.from_track_id)?;
         let to = self.analysis_of(plan.to_track_id)?;
         let master = self.expected_master_bpm(plan.from_track_id);
         let master = if master > 0.0 { master } else { from.bpm };
-        let resolved = automix::resolve(&plan, &from, &to, master);
-        if plan.source.is_empty() {
-            plan.source = "ai".into();
-        }
+        let human = plan.source == "user";
+        let gate = self.gate_ctx(plan.from_track_id, plan.to_track_id, human);
+        // resolve with guardrails + low-EQ validator (pure; see automix::resolve_checked)
+        let resolved = automix::resolve_checked(&mut plan, &from, &to, master, &gate);
         let mut dj = self.dj.lock();
         dj.plan_rev += 1;
         let rev = dj.plan_rev;
@@ -2102,7 +2189,13 @@ impl Core {
     /// energy, the mix points from each song's phrases. `overrides` (keyed by to_track_id)
     /// change single transitions; anything left out is planned here. Starts the set when
     /// nothing is playing and `start` is set. Returns one line per transition.
-    pub fn build_set(&self, ids: Vec<i64>, replace: bool, overrides: &[serde_json::Value], start: bool) -> Result<Vec<String>> {
+    pub fn build_set(&self, ids: Vec<i64>, replace: bool, overrides: &[serde_json::Value], start: bool, family: automix::StyleFamily) -> Result<Vec<String>> {
+        self.build_set_inner(ids, replace, overrides, start, family, false)
+    }
+
+    /// `keep_armed`: leave the currently armed transition's pair alone (used by style-family
+    /// re-plans so the already-armed mix keeps its compiled plan and revision).
+    fn build_set_inner(&self, ids: Vec<i64>, replace: bool, overrides: &[serde_json::Value], start: bool, family: automix::StyleFamily, keep_armed: bool) -> Result<Vec<String>> {
         let mut notes = Vec::new();
         let ids: Vec<i64> = ids
             .into_iter()
@@ -2136,13 +2229,27 @@ impl Core {
         };
         let queue = self.queue_tracks(ids.clone(), replace)?;
         let order: Vec<i64> = prev.into_iter().chain(ids.iter().copied().filter(|id| Some(*id) != prev)).collect();
+        let (mut recent, recent_fx) = {
+            let dj = self.dj.lock();
+            (dj.recent_styles.clone(), dj.recent_fx.clone())
+        };
         for w in order.windows(2) {
             let (from, to) = (w[0], w[1]);
             let (Some(ft), Some(tt), Ok(fa), Ok(ta)) = (self.lib.track(from), self.lib.track(to), self.analysis_of(from), self.analysis_of(to)) else { continue };
             let master = self.expected_master_bpm(from);
             let master = if master > 0.0 { master } else { fa.bpm };
-            let style = automix::auto_style(&ft, &tt, &fa, &ta, master);
-            let mut plan = automix::auto_plan(&ft, &tt, style);
+            if keep_armed {
+                let armed_style = self.dj.lock().armed.as_ref().filter(|a| a.from == from && a.to == to).map(|a| a.resolved.style);
+                if let Some(style) = armed_style {
+                    recent.push(style);
+                    if recent.len() > 3 {
+                        recent.remove(0);
+                    }
+                    continue; // armed transition keeps its plan + revision untouched
+                }
+            }
+            let gate = self.gate_ctx(from, to, false);
+            let mut plan = automix::choose_plan(family, &ft, &tt, &fa, &ta, master, &gate.vocal_from, &gate.vocal_to, &recent, &recent_fx);
             plan.source = "ai".into();
             plan.notes = "set plan".into();
             if let Some(o) = overrides.iter().find(|o| o["to_track_id"].as_i64() == Some(to)) {
@@ -2161,16 +2268,24 @@ impl Core {
                     Err(e) => notes.push(format!("override for #{to} ignored: {e}")),
                 }
             }
+            recent.push(plan.style);
+            if recent.len() > 3 {
+                recent.remove(0);
+            }
             match self.plan_transition(plan) {
-                Ok(r) => notes.push(format!(
-                    "#{from} → #{to} {}: {} over {} bars from bar {}{}{}",
-                    self.track_name(to),
-                    r.style.name(),
-                    r.length_bars,
-                    r.mix_out_bar,
-                    if r.tempo_synced { String::new() } else { format!(" (tempo {:.0}→{:.0}, not beat-matched)", master, ta.bpm) },
-                    r.warnings.first().map(|w| format!(" — {w}")).unwrap_or_default()
-                )),
+                Ok(r) => {
+                    let gates: Vec<String> = r.gates.iter().filter(|g| g.auto_corrected || g.gate == "tempo_stretch" || g.gate == "unsynced_drop_swap").map(|g| format!(" [{}: {}]", g.gate, g.detail)).collect();
+                    notes.push(format!(
+                        "#{from} → #{to} {}: {} over {} bars from bar {}{}{}{}",
+                        self.track_name(to),
+                        r.style.name(),
+                        r.length_bars,
+                        r.mix_out_bar,
+                        if r.tempo_synced { String::new() } else { format!(" (tempo {:.0}→{:.0}, not beat-matched)", master, ta.bpm) },
+                        r.warnings.first().map(|w| format!(" — {w}")).unwrap_or_default(),
+                        if gates.is_empty() { String::new() } else { format!(" [gates:{}]", gates.join(";")) }
+                    ));
+                }
                 Err(e) => notes.push(format!("#{from} → #{to}: {e}")),
             }
         }
@@ -2257,6 +2372,8 @@ impl Core {
             dj.agent_failures = 0;
             dj.log.clear();
             dj.copilot = crate::copilot::Copilot::default();
+            dj.recent_styles.clear();
+            dj.recent_fx.clear();
             dj.history.clear();
             dj.history_at.clear();
             if let Some(id) = on_air {
@@ -2705,6 +2822,27 @@ impl Core {
         s.save(&self.data_dir)
     }
 
+    /// Change the set-level style preference and re-plan every queued transition with it
+    /// (the armed transition keeps playing; the library is untouched). Returns the number
+    /// of queued tracks that were re-planned.
+    pub fn set_style_family(&self, family: automix::StyleFamily) -> Result<usize> {
+        self.settings.lock().mixing.style_family = family;
+        self.save_settings()?;
+        self.log("system", format!("Style preference: {}", family.label()));
+        let (ids, agent_running, start_requested, armed_pair) = {
+            let dj = self.dj.lock();
+            (dj.queue.iter().copied().collect::<Vec<_>>(), dj.agent_running, dj.start_requested, dj.armed.as_ref().map(|a| (a.from, a.to)))
+        };
+        if ids.is_empty() || agent_running || start_requested {
+            return Ok(0);
+        }
+        // Re-plan the queued transitions with the new family; the currently armed pair is
+        // skipped so its compiled plan and revision stay untouched (tick loop won't cancel it).
+        self.build_set_inner(ids.clone(), true, &[], false, family, true)?;
+        let kept_armed = armed_pair.is_some_and(|(_, to)| ids.first() == Some(&to));
+        Ok(ids.len().saturating_sub(usize::from(kept_armed)))
+    }
+
     // ------------------------------------------------------------ director
 
     pub fn spawn_director(self: &Arc<Self>) {
@@ -2941,7 +3079,8 @@ impl Core {
             })
         };
         let master = self.master_bpm(cur);
-        let mut resolved = automix::resolve(&plan, &fa, &ta, master);
+        let gate = self.gate_ctx(cur, next, plan.source == "user");
+        let mut resolved = automix::resolve_with(&plan, &fa, &ta, master, &gate);
         // the DJ moved things (jumped ahead, called a mix off): not before this bar
         if let Some(min) = self.dj.lock().copilot.min_out_bar {
             let last = (fa.bars as f64 - resolved.length_bars).max(resolved.mix_out_bar);
@@ -2957,6 +3096,22 @@ impl Core {
             dj.next_trans_id
         };
         let compiled = automix::compile(id, &plan, &resolved, &ta, m, o);
+        {
+            // remember what actually went out (soft cooldowns in scoring)
+            let mut dj = self.dj.lock();
+            for e in compiled.fx.iter().filter(|e| e.on) {
+                dj.recent_fx.push(e.kind);
+            }
+            while dj.recent_fx.len() > 3 {
+                dj.recent_fx.remove(0);
+            }
+            if dj.recent_styles.last().copied() != Some(resolved.style) {
+                dj.recent_styles.push(resolved.style);
+                while dj.recent_styles.len() > 3 {
+                    dj.recent_styles.remove(0);
+                }
+            }
+        }
         self.engine.send(Cmd::Arm(Box::new(compiled)));
         let info = ArmedInfo {
             id,
@@ -2983,6 +3138,9 @@ impl Core {
         );
         for w in &resolved.warnings {
             self.log("system", format!("Plan adjusted: {w}"));
+        }
+        for g in resolved.gates.iter().filter(|g| g.auto_corrected) {
+            self.log("system", format!("Guardrail {}: {}", g.gate, g.detail));
         }
     }
 

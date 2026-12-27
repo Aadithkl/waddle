@@ -194,6 +194,8 @@ const MIX_STYLES: [string, string, string][] = [
   ["filter_sweep", "Filter sweep", "The other deck filters away while this one opens up"],
   ["echo_out", "Echo out", "The other deck echoes out; this one drops in — works at any tempo"],
   ["cut", "Cut", "Straight switch on the next bar"],
+  ["drop_swap", "Drop swap", "Hard cut on this drop downbeat into the other track's drop"],
+  ["selector", "Selector", "Full-play fallback: next track enters at full gain while the old tail fades (~2.5 s)"],
 ];
 
 /** Transition from the playing deck into this one. */
@@ -203,7 +205,7 @@ function MixMenu({ deck, x, y, onClose }: { deck: number; x: number; y: number; 
   const go = () => {
     onClose();
     api
-      .mixTo(deck, style, style === "cut" ? 1 : bars)
+      .mixTo(deck, style, style === "cut" ? 1 : style === "drop_swap" || style === "selector" ? undefined : bars)
       .then((m) => toast(m, undefined, 6000))
       .catch((e) => toast(String(e)));
   };
@@ -218,7 +220,7 @@ function MixMenu({ deck, x, y, onClose }: { deck: number; x: number; y: number; 
           {l}
         </button>
       ))}
-      {style !== "cut" && (
+      {style !== "cut" && style !== "drop_swap" && style !== "selector" && (
         <div className="lf-row mix-len">
           <span className="lp-lbl">Length</span>
           {[4, 8, 16].map((n) => (

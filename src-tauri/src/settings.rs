@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::automix::Style;
+use crate::automix::{Style, StyleFamily};
 use crate::engine::AudioConfig;
 use crate::midi::Binding;
 
@@ -17,6 +17,8 @@ pub struct MixingSettings {
     pub tempo_slider_pct: f64,
     /// Style used when the AI hasn't planned a transition.
     pub default_style: Style,
+    /// Set-level style family preference (Auto = the scorer picks any style).
+    pub style_family: StyleFamily,
     /// Snap cue / hot cue points to the beat grid.
     pub quantize: bool,
     pub limiter: bool,
@@ -32,7 +34,7 @@ pub struct MixingSettings {
 
 impl Default for MixingSettings {
     fn default() -> Self {
-        MixingSettings { sync_range_pct: 8.0, tempo_slider_pct: 8.0, default_style: Style::BassSwap, quantize: true, limiter: true, cue_mix: 0.5, auto_stems: true, prepare_library: true }
+        MixingSettings { sync_range_pct: 8.0, tempo_slider_pct: 8.0, default_style: Style::BassSwap, style_family: StyleFamily::Auto, quantize: true, limiter: true, cue_mix: 0.5, auto_stems: true, prepare_library: true }
     }
 }
 

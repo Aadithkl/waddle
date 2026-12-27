@@ -255,7 +255,7 @@ pub fn synth(name: &str, sr: u32) -> Option<Arc<TrackBuf>> {
         samples.push(l as f32);
         samples.push(r as f32);
     }
-    Some(Arc::new(TrackBuf { track_id: 0, samples: Arc::new(samples), sr, bpm: 0.0, first_beat: 0.0 }))
+    Some(Arc::new(TrackBuf { track_id: 0, samples: Arc::new(samples), sr, bpm: 0.0, first_beat: 0.0, trim: 1.0 }))
 }
 
 /// One slot as the engine plays it.

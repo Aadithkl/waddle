@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 
 use crate::engine::EngineHandle;
+use crate::winproc::HideWindow;
 
 /// How often the on-air timeline is sampled.
 pub const DT: f64 = 0.25;
@@ -623,13 +624,27 @@ fn drawtext_filter(cues: &[(f64, String, String)], dur: f64, text_dir: &Path) ->
     Ok((format!("[0:v]{}[v]", parts.join(",")), files))
 }
 
-/// Render `wav` to `out`. cues: (seconds, title, artist). Blocks while it renders.
+/// ffmpeg's last words, flattened to one line for the error message / log.
+#[cfg(not(target_os = "macos"))]
+fn stderr_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().rev().take(400).collect::<String>().chars().rev().collect()
+}
+
+/// Render `wav` to `out` with the system ffmpeg. cues: (seconds, title, artist). Blocks while it renders.
 #[cfg(not(target_os = "macos"))]
 pub fn render(wav: &Path, out: &Path, samples: &[Sample], cues: &[(f64, String, String)], job: &Job) -> Result<()> {
+    let ffmpeg = crate::stream::system_ffmpeg().ok_or_else(|| anyhow!("ffmpeg not found on PATH — install it (`winget install Gyan.FFmpeg`) to export video"))?;
+    render_with(&ffmpeg, wav, out, samples, cues, job)
+}
+
+/// Render with a given ffmpeg executable (tests inject a failing one).
+#[cfg(not(target_os = "macos"))]
+fn render_with(ffmpeg: &Path, wav: &Path, out: &Path, samples: &[Sample], cues: &[(f64, String, String)], job: &Job) -> Result<()> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
-    let ffmpeg = crate::stream::system_ffmpeg().ok_or_else(|| anyhow!("ffmpeg not found on PATH — install it (`winget install Gyan.FFmpeg`) to export video"))?;
     let dec = crate::decode::decode_file(wav)?;
     let (w, h, fps) = (1920usize, 1080usize, 30usize);
     let dur = dec.duration().max(0.0);
@@ -638,14 +653,16 @@ pub fn render(wav: &Path, out: &Path, samples: &[Sample], cues: &[(f64, String, 
     std::fs::create_dir_all(&text_dir)?;
     let (filter, text_files) = drawtext_filter(cues, dur, &text_dir)?;
 
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "pipe:0", "-i"])
+    let mut cmd = Command::new(ffmpeg);
+    // errors only: the stderr pipe stays quiet unless something actually goes wrong
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "pipe:0", "-i"])
         .arg(wav)
         .args(["-filter_complex", &filter, "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", &format!("{}", w * h * 5), "-g", &format!("{}", fps * 2), "-preset", "veryfast", "-c:a", "aac", "-b:a", "256k"])
         .arg(out)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    cmd.hide_window();
     let mut child = cmd.spawn().map_err(|e| anyhow!("couldn't start ffmpeg: {e}"))?;
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no ffmpeg stdin"))?;
     let mut stderr = child.stderr.take();
@@ -687,7 +704,7 @@ pub fn render(wav: &Path, out: &Path, samples: &[Sample], cues: &[(f64, String, 
         let age = cues.iter().rev().find(|c| c.0 <= t).map(|c| t - c.0);
         let frame = painter.frame_with_overlays(bal_s, age, Some(if dur > 0.0 { t / dur } else { 0.0 }));
         if let Err(e) = stdin.write_all(frame) {
-            fail = Some(format!("ffmpeg stopped accepting frames: {e}"));
+            fail = Some(format!("ffmpeg stopped accepting frames at {t:.1}s ({e})"));
             break;
         }
         job.progress.store(((f + 1) as f64 / nframes as f64).to_bits(), Ordering::Relaxed);
@@ -704,15 +721,31 @@ pub fn render(wav: &Path, out: &Path, samples: &[Sample], cues: &[(f64, String, 
     let _ = std::fs::remove_dir(&text_dir);
     if let Some(f) = fail {
         let _ = std::fs::remove_file(out);
-        return Err(anyhow!(f));
+        if f == "cancelled" {
+            return Err(anyhow!("cancelled"));
+        }
+        // ffmpeg's own explanation (missing encoder, bad filter, disk error, …) must never be lost
+        let tail = stderr_tail(&err_text);
+        let code = match &status {
+            Ok(s) => s.code().map(|c| format!(", exit code {c}")).unwrap_or_else(|| ", terminated".into()),
+            Err(_) => String::new(),
+        };
+        return Err(anyhow!("{f}{code}{}", if tail.is_empty() { String::new() } else { format!(" — ffmpeg: {tail}") }));
     }
     match status {
         Ok(s) if s.success() => Ok(()),
-        _ => {
+        Ok(s) => {
             let _ = std::fs::remove_file(out);
-            let text = String::from_utf8_lossy(&err_text);
-            let tail: String = text.chars().rev().take(400).collect::<String>().chars().rev().collect();
-            Err(anyhow!("ffmpeg couldn't encode the video: {}", tail.trim()))
+            let tail = stderr_tail(&err_text);
+            let how = s.code().map(|c| format!("exit code {c}")).unwrap_or_else(|| "terminated".into());
+            Err(anyhow!(
+                "ffmpeg couldn't encode the video ({how}): {}",
+                if tail.is_empty() { "no error output".into() } else { tail }
+            ))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(out);
+            Err(anyhow!("couldn't wait for ffmpeg: {e}"))
         }
     }
 }
@@ -758,5 +791,60 @@ mod tests {
         assert_eq!(frame.len(), 320 * 180 * 4);
         assert!(frame.chunks_exact(4).any(|px| px != [11, 9, 9, 255]), "the frame must differ from the background");
         assert!(frame.chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn write_test_wav(path: &std::path::Path, secs: f64) {
+        let (rec, mut tap) = crate::recorder::Recording::start(path, 48000).unwrap();
+        let frames = (48000.0 * secs) as usize;
+        for i in 0..frames {
+            let x = (i as f32 * 0.05).sin() * 0.25;
+            tap.push(x, x);
+        }
+        tap.flush();
+        drop(tap);
+        rec.finish().unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn viz_tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("waddle-viz-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn renders_a_short_video() {
+        let Some(ffmpeg) = crate::stream::system_ffmpeg() else { return };
+        let dir = viz_tmp("ok");
+        let wav = dir.join("in.wav");
+        write_test_wav(&wav, 0.5);
+        let out = dir.join("out.mp4");
+        let cues = vec![(0.0, "Test Song".to_string(), "Test Artist".to_string())];
+        let samples = vec![Sample { balance: 0.0, track: Some(1) }; 2];
+        let r = render_with(&ffmpeg, &wav, &out, &samples, &cues, &Job::default());
+        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "render failed: {:?}", r.err());
+        assert!(size > 1000, "mp4 too small: {size} bytes");
+    }
+
+    #[cfg(all(windows, not(target_os = "macos")))]
+    #[test]
+    fn early_ffmpeg_exit_keeps_its_stderr_in_the_error() {
+        let dir = viz_tmp("fail");
+        let wav = dir.join("in.wav");
+        write_test_wav(&wav, 0.5);
+        let fake = dir.join("fake-ffmpeg.cmd");
+        std::fs::write(&fake, "@echo off\r\necho simulated ffmpeg failure: encoder exploded 1>&2\r\nexit /b 3\r\n").unwrap();
+        let out = dir.join("out.mp4");
+        let err = render_with(&fake, &wav, &out, &[], &[], &Job::default()).expect_err("the fake ffmpeg must fail");
+        let msg = format!("{err:#}");
+        let partial = out.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(msg.contains("simulated ffmpeg failure"), "ffmpeg stderr missing from error: {msg}");
+        assert!(!partial, "a failed render must not leave a partial mp4");
     }
 }

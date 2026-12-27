@@ -9,6 +9,9 @@ pub mod stems;
 pub mod lyrics;
 pub mod analysis;
 pub mod automix;
+pub mod beats;
+pub mod profile;
+pub mod winproc;
 mod copilot;
 mod core;
 pub mod decode;
@@ -915,6 +918,14 @@ fn get_settings(core: CoreState) -> settings::Settings {
     core.settings.lock().clone()
 }
 
+/// Set the set-level style family preference and re-plan queued transitions with it
+/// (armed transition untouched, library untouched). Returns how many queued tracks re-planned.
+#[tauri::command]
+fn set_style_family(core: CoreState, family: String) -> Result<usize, String> {
+    let fam = automix::StyleFamily::parse(&family).ok_or_else(|| format!("unknown style family \"{family}\""))?;
+    core.set_style_family(fam).map_err(err)
+}
+
 #[tauri::command]
 fn list_audio_devices() -> Vec<engine::DeviceInfo> {
     engine::list_devices()
@@ -1110,6 +1121,8 @@ pub fn run() {
             engine.send(Cmd::SetLimiter(prefs.mixing.limiter));
             engine.send(Cmd::SetCueMix(prefs.mixing.cue_mix));
             stems::init(data_dir.clone(), lib.clone());
+            beats::init(data_dir.join("beat-models"));
+            beats::warm_up();
             if prefs.mixing.auto_stems {
                 stems::warm_up();
             }
@@ -1322,6 +1335,7 @@ pub fn run() {
             opencode_models,
             ai_fetch_models,
             get_settings,
+            set_style_family,
             list_audio_devices,
             save_settings,
             reanalyze_all,

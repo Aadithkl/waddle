@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+
+use crate::winproc::HideWindow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -64,7 +66,7 @@ fn yt_dlp_argv() -> Option<Vec<String>> {
 
 /// `python -m yt_dlp --version`, killed after 10 s so a hung interpreter can't stall us.
 fn python_has_yt_dlp(py: &std::path::Path) -> bool {
-    let Ok(mut child) = Command::new(py).args(["-m", "yt_dlp", "--version"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+    let Ok(mut child) = Command::new(py).args(["-m", "yt_dlp", "--version"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_window().spawn() else {
         return false;
     };
     let t0 = Instant::now();
@@ -129,7 +131,7 @@ fn detect_yt_dlp_argv() -> Option<Vec<String>> {
 fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_window().status();
     }
     #[cfg(not(windows))]
     {
@@ -151,6 +153,7 @@ fn run_capture(args: &[&str], timeout: Duration) -> Result<(Vec<u8>, Vec<u8>, Ex
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .hide_window()
         .spawn()
         .map_err(|e| anyhow!("couldn't run yt-dlp: {e}"))?;
     let mut so = child.stdout.take().expect("piped stdout");
@@ -350,6 +353,7 @@ pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .hide_window()
         .spawn()
         .map_err(|e| anyhow!("couldn't run yt-dlp: {e}"))?;
     let mut se = child.stderr.take().expect("piped stderr");

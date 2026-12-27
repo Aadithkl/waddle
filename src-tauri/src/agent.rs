@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::core::{mcp_url, Core};
 use crate::settings::OpenAiSettings;
+use crate::winproc::HideWindow;
 
 #[derive(Clone, Debug)]
 pub struct ClaudeInfo {
@@ -43,7 +44,7 @@ fn resolve_shim_exe(p: PathBuf) -> PathBuf {
 /// launcher first, and CreateProcess cannot run it.
 #[cfg(windows)]
 fn where_first_exe(name: &str) -> Option<PathBuf> {
-    let out = Command::new("where").arg(name).output().ok()?;
+    let out = Command::new("where").arg(name).hide_window().output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -224,7 +225,8 @@ const DJ_SYSTEM: &str = r#"You are the resident AI DJ inside Waddle, a desktop D
 How the app works
 - Every analyzed track has BPM, Camelot key, a 1-10 energy score and phrase sections measured in BARS (bar 0 = first downbeat, 4 beats per bar).
 - build_set queues a set AND plans every transition in one call — always use it to set up or extend a set (never queue_tracks + one plan_transition per pair: that is slow and the music waits on you). The app picks each mix's style and places it on the phrases; add overrides only for special moments. plan_transition is for changing one transition. The audio engine executes plans sample-accurately on the beat grid and auto-syncs tempo (within ±8%, half/double folded).
-- Styles: bass_swap (incoming at full volume with lows killed, lows swap at bass_swap_bar; the DnB/jungle staple), blend (long volume crossfade with bass swap; house/techno/melodic), filter_sweep (outgoing high-passes away while incoming low-pass opens; good out of breakdowns), echo_out (beat-synced echo on the outgoing then cut; use for tempo jumps or key clashes), brake (vinyl stop on the outgoing, incoming drops in on the beat it stops; great for big genre/tempo jumps), cut (hard cut on the downbeat for drama), custom (provide automation lanes).
+- Styles: bass_swap (incoming at full volume with lows killed, lows swap at bass_swap_bar; the DnB/jungle staple), blend (long volume crossfade with bass swap; house/techno/melodic), filter_sweep (outgoing high-passes away while incoming low-pass opens; good out of breakdowns), echo_out (beat-synced echo on the outgoing then cut; use for tempo jumps or key clashes), brake (vinyl stop on the outgoing, incoming drops in on the beat it stops; great for big genre/tempo jumps), cut (hard cut on the downbeat for drama), selector (full-play, no time-stretch: B enters at full gain while A's tail fades over ~2.5 s; soul/jazz/funk/ambient/vinyl or safe fallback when beat-matching doesn't fit), drop_swap (A's buildup ends -> hard cut on A's drop downbeat, B starts exactly on its own drop downbeat; synced when within ±8%, clean unsynced hard cut when wider), custom (provide automation lanes).
+- Style families when the listener names one: Hypnotic Blend = blend / bass_swap; Quick-Cut = cut / echo_out; Open-Format Bridge = echo_out / brake; Selector = selector; Performance = drop_swap. `blend`/`bass_swap`/`filter_sweep` are allowed up to ±8% tempo gap (5–8% is fine but softly penalized; wider gaps auto-route to echo_out). `drop_swap` is a hard cut: synced within ±8%, clean unsynced cut beyond (no overlap to drift). A drifting tempo grid routes beat-matched styles to `selector` (full play, no beat-match). Hard guardrails (drifting tempo grid, vocal clash when both tracks' vocals are known, low-EQ clash on overlapping styles, missing drop for drop_swap) auto-correct the plan and list every change in `gates` — read them and adapt instead of repeating the rejected plan; a very early mix-out (<8 bars) is only a soft `play_floor` note. Sudden peak-time energy jumps are a valid move: cut / drop_swap / bass_swap are never blocked for an energy lift, and cooldowns are soft nudges only.
 - Phrasing (do this like a pro): leave mix_out_bar and mix_in_bar OUT of plan_transition. The engine then hands each track over where its 2nd drop ends (about 1.5-2.5 minutes per track, like a real EDM set — never play whole songs), runs the incoming track's build UNDER the outgoing drop with its bass cut, lands the incoming drop exactly where the outgoing drop ends (the bass swaps on that downbeat) and lets the outgoing track ring out a few bars with an echo. Both tracks are heard together, so the set flows instead of playing songs one by one. When the keys fit (same Camelot or ±1) and both songs' vocals / music are ready, the app also does a vocal carry: the outgoing VOCAL keeps singing over the new drop for a few bars (vocal_carry false to stop it) — so order the set with harmonic moves wherever you can. Keys that clash are fixed by KEY SHIFT automatically (the incoming track is transposed up to ±2 semitones, tempo unchanged; plan key_shift to force a value, 0 = never), and with a vocal carry the outgoing 2-bar vocal hook loops over the new drop for 8 bars. Never let two drops' basslines overlap.
 - Transition FX: plan_transition takes `fx` — effects the transition fires by itself on the beat while the set plays (you won't be running then). Give big moments one: e.g. a flanger on the incoming build ({deck:"in", at_bar:0, effect:"flanger", beats:16, for_bars:<bars to the swap>}), a roll on the outgoing in the bar before the drop ({deck:"out", at_bar:<swap-1>, effect:"roll", beats:0.5, for_bars:1}), reverb/spiral on the outgoing as it leaves. Without fx the outgoing track echoes out (the default) — fine for most mixes; vary it across the set.
 - Beat FX (deck_fx) make it sound like a real EDM set — use them, sparingly and on the beat: an echo out on the outgoing track's last phrase (echo 1 or 3/4 beat, level ~0.6, for_beats 4 just before a cut); a build into a drop (flanger or phaser 16–32 beats, or reverb rising, then off ON the drop); a roll of 1 → 1/2 → 1/4 beat across the last bar before a drop (for_beats 4 each); trans 1/4 on a breakdown for energy; reverb or spiral for a dramatic exit. Effects switch on with the next beat. Turn an effect off (on=false) when its moment is over; echo / reverb / spiral tails ring on by themselves. Don't keep effects running for whole tracks.
@@ -274,11 +276,21 @@ pub fn playbook(core: &Core) -> String {
         .filter(|l| !l.trim_start().starts_with('#') && !l.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    if mine.trim().is_empty() {
+    let mut out = if mine.trim().is_empty() {
         PLAYBOOK.to_string()
     } else {
         format!("{PLAYBOOK}\n\n## The listener's own rules (these override everything above)\n{mine}")
-    }
+    };
+    let fam = core.settings.lock().mixing.style_family;
+    let pref = match fam {
+        crate::automix::StyleFamily::Auto => "Auto — pick each style with the scorer (Hypnotic Blend, Quick-Cut, Open-Format, Selector, Drop-Swap as fits).".to_string(),
+        crate::automix::StyleFamily::Hypnotic => "Hypnotic Blend — prefer `blend` / `bass_swap` for the set's transitions (pass style=hypnotic to build_set).".to_string(),
+        crate::automix::StyleFamily::QuickCut => "Quick-Cut — prefer `cut` / `echo_out` for the set's transitions (pass style=quick_cut to build_set).".to_string(),
+        crate::automix::StyleFamily::OpenFormat => "Open-Format — prefer `echo_out` / `brake` for the set's transitions (pass style=open_format to build_set).".to_string(),
+        crate::automix::StyleFamily::Selector => "Selector — play tracks in full with `selector` (no beat-matching, ~2.5 s tail fade; pass style=selector to build_set).".to_string(),
+    };
+    out.push_str(&format!("\n\n## Current style preference (set in the app, {})\n{pref}\n", fam.name()));
+    out
 }
 
 fn base_args(core: &Core, prompt: String) -> Vec<String> {
@@ -487,6 +499,7 @@ fn run_claude(core: Arc<Core>, prompt: String, label: &'static str) {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .hide_window()
             .spawn();
         let mut child = match child {
             Ok(c) => c,
@@ -756,6 +769,7 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd.hide_window();
 
     std::thread::spawn(move || {
         if core.dj.lock().agent_cancel {
@@ -836,6 +850,7 @@ pub fn opencode_models() -> Result<Vec<String>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .hide_window()
         .spawn()
         .map_err(|e| format!("couldn't run opencode models: {e}"))?;
     let mut so = child.stdout.take();
@@ -1063,7 +1078,7 @@ pub fn stop(core: &Core) {
         #[cfg(unix)]
         let _ = Command::new("kill").arg(pid.to_string()).status();
         #[cfg(windows)] // /T: the claude .cmd shim spawns a node child; kill the whole tree
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_window().status();
         core.log("system", "Stopped the AI DJ.");
     } else if core.dj.lock().agent_running {
         // Between the gate check and the spawn: ask the run thread to abort before it starts.

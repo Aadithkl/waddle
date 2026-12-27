@@ -17,6 +17,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
 
 use crate::analysis::{self, Analysis, Section, Waveform};
+use crate::winproc::HideWindow;
 use crate::decode::{self, Decoded};
 use crate::engine::TrackBuf;
 use serde_json::{json, Value};
@@ -165,7 +166,7 @@ pub fn parts(src: i64) -> Result<(Arc<TrackBuf>, Arc<TrackBuf>)> {
     let dir = ensure_separated(src)?;
     let buf = |name: &str| -> Result<Arc<TrackBuf>> {
         let d = decode::decode_file(&dir.join(name))?;
-        Ok(Arc::new(TrackBuf { track_id: src, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: 0.0, first_beat: 0.0 }))
+        Ok(Arc::new(TrackBuf { track_id: src, samples: Arc::new(d.samples), sr: d.sample_rate, bpm: 0.0, first_beat: 0.0, trim: 1.0 }))
     };
     let (v, m) = (buf("vocals.flac")?, buf("instrumental.flac")?);
     let mut c = PARTS.lock();
@@ -341,7 +342,7 @@ fn run_job(src: i64, track: &crate::library::Track, dir: &Path, first_sec: f64, 
             valid.push([c.start, c.end]);
             // early pieces right away, then every few (each publish copies the song)
             if c.done < c.of && (c.done <= 2 || c.done % 3 == 0) {
-                let buf = |x: &Vec<f32>| Arc::new(TrackBuf { track_id: src, samples: Arc::new(x.clone()), sr: stem_sr, bpm: 0.0, first_beat: 0.0 });
+                let buf = |x: &Vec<f32>| Arc::new(TrackBuf { track_id: src, samples: Arc::new(x.clone()), sr: stem_sr, bpm: 0.0, first_beat: 0.0, trim: 1.0 });
                 *PARTIAL.lock() = Some(Partial { src, vocals: buf(&voc), music: buf(&mus), valid: valid.clone(), gen: GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) });
             }
             on_chunk(c);
@@ -357,7 +358,7 @@ fn run_job(src: i64, track: &crate::library::Track, dir: &Path, first_sec: f64, 
         // the whole song is in memory already: no need to read the files back
         let mut c = PARTS.lock();
         c.retain(|p| p.0 != src);
-        let buf = |x: Vec<f32>| Arc::new(TrackBuf { track_id: src, samples: Arc::new(x), sr: stem_sr, bpm: 0.0, first_beat: 0.0 });
+        let buf = |x: Vec<f32>| Arc::new(TrackBuf { track_id: src, samples: Arc::new(x), sr: stem_sr, bpm: 0.0, first_beat: 0.0, trim: 1.0 });
         c.insert(0, (src, buf(voc), buf(mus)));
         c.truncate(3);
     }
@@ -445,15 +446,15 @@ pub(crate) fn find_uv() -> Option<PathBuf> {
 /// process priority classes are a later refinement).
 pub(crate) fn nice_command(program: &std::path::Path) -> Command {
     #[cfg(unix)]
-    {
+    let mut c = {
         let mut c = Command::new("/usr/bin/nice");
         c.args(["-n", "10"]).arg(program);
         c
-    }
+    };
     #[cfg(not(unix))]
-    {
-        Command::new(program)
-    }
+    let mut c = Command::new(program);
+    c.hide_window();
+    c
 }
 
 /// A system Python for `python -m venv` when uv isn't around: `/usr/bin/python3`
@@ -467,7 +468,7 @@ fn system_python() -> Option<PathBuf> {
         }
     }
     for exe in ["python3", "python"] {
-        if Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+        if Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).hide_window().status().map(|s| s.success()).unwrap_or(false) {
             return Some(PathBuf::from(exe));
         }
     }
@@ -475,7 +476,7 @@ fn system_python() -> Option<PathBuf> {
 }
 
 pub(crate) fn run(cmd: &mut Command, what: &str) -> Result<()> {
-    let out = cmd.output().with_context(|| format!("{what}: couldn't start"))?;
+    let out = cmd.hide_window().output().with_context(|| format!("{what}: couldn't start"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("{what} failed: {}", err.lines().last().unwrap_or(""));
@@ -501,6 +502,7 @@ pub(crate) fn ensure_env() -> Result<PathBuf> {
         // numpy<2 (in PACKAGES) has no wheels for Python 3.13+: fail with a clear message.
         let ver = Command::new(&sys_py)
             .args(["-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"])
+            .hide_window()
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -634,6 +636,117 @@ pub fn vocal_sections(voc: &[f32], mix: &[f32], bars: usize) -> Vec<Section> {
     out
 }
 
+// ---------------------------------------------------------------- 250 ms vocal spans
+
+/// Frame hop of the fine vocal-activity mask (seconds).
+pub const VOCAL_SPAN_HOP_SEC: f32 = 0.25;
+/// Bump when the span computation changes: old caches are recomputed.
+pub const VOCAL_SPAN_VERSION: u32 = 1;
+
+/// Finer vocal activity than per-bar RMS: one boolean per 250 ms frame of the separated
+/// vocal stem, cached in `<stems>/<id>/vocal-spans.json`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct VocalSpans {
+    pub version: u32,
+    pub hop_sec: f32,
+    pub active: Vec<bool>,
+}
+
+impl VocalSpans {
+    /// Fraction of frames active in `[start_sec, end_sec)`.
+    pub fn fraction_in(&self, start_sec: f64, end_sec: f64) -> f32 {
+        if self.active.is_empty() || end_sec <= start_sec {
+            return 0.0;
+        }
+        let hop = self.hop_sec.max(0.01) as f64;
+        let i0 = (start_sec.max(0.0) / hop).floor() as usize;
+        let i1 = ((end_sec.max(0.0) / hop).ceil() as usize).min(self.active.len());
+        if i1 <= i0 {
+            return 0.0;
+        }
+        let on = self.active[i0..i1].iter().filter(|b| **b).count();
+        on as f32 / (i1 - i0) as f32
+    }
+    /// Fraction of the whole song with singing.
+    pub fn density(&self) -> f32 {
+        if self.active.is_empty() {
+            return 0.0;
+        }
+        self.active.iter().filter(|b| **b).count() as f32 / self.active.len() as f32
+    }
+    /// Per-bar vocal state on the track's grid: a bar counts as active when at least a
+    /// quarter of its 250 ms frames have singing.
+    pub fn bar_state(&self, first_beat: f64, bpm: f64, bars: usize) -> crate::automix::VocalState {
+        let bar = 240.0 / bpm.max(1.0);
+        let active: Vec<bool> = (0..bars).map(|b| self.fraction_in(first_beat + b as f64 * bar, first_beat + (b + 1) as f64 * bar) >= 0.25).collect();
+        crate::automix::VocalState::from_active(active)
+    }
+}
+
+/// Compute 250 ms vocal activity frames from a separated vocal buffer (interleaved stereo):
+/// RMS per frame, threshold relative to the typical sung level (a quarter of the median of
+/// the non-silent frames), like `vocal-bars.json` but 4× finer.
+pub fn compute_vocal_spans(voc: &[f32], sr: u32) -> VocalSpans {
+    let frames = voc.len() / 2;
+    let hop = ((VOCAL_SPAN_HOP_SEC as f64 * sr as f64).round() as usize).max(1);
+    let n = frames / hop;
+    let mut rms: Vec<f32> = Vec::with_capacity(n);
+    for k in 0..n {
+        let s = k * hop;
+        let e = s + hop;
+        let sum: f64 = voc[2 * s..2 * e].iter().map(|x| (*x as f64) * (*x as f64)).sum();
+        rms.push((sum / (2 * (e - s)) as f64).sqrt() as f32);
+    }
+    let mut pos: Vec<f32> = rms.iter().copied().filter(|x| *x > 1e-4).collect();
+    if pos.len() < 2 {
+        return VocalSpans { version: VOCAL_SPAN_VERSION, hop_sec: VOCAL_SPAN_HOP_SEC, active: vec![false; n] };
+    }
+    pos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = pos[pos.len() / 2].max(1e-6);
+    let thr = (med * 0.25).max(1e-5);
+    let active: Vec<bool> = rms.iter().map(|x| *x >= thr).collect();
+    VocalSpans { version: VOCAL_SPAN_VERSION, hop_sec: VOCAL_SPAN_HOP_SEC, active }
+}
+
+/// Path of the cached 250 ms vocal spans (inside the track's stem folder).
+pub fn vocal_spans_file(src: i64, src_path: &str) -> Option<PathBuf> {
+    Some(stem_dir(src, src_path).ok()?.join("vocal-spans.json"))
+}
+
+/// Compute + cache `vocal-spans.json` from an already decoded vocal buffer, so preparing a
+/// separated track never leaves the planner decoding FLAC on the hot path.
+pub fn save_vocal_spans(src: i64, src_path: &str, voc: &[f32], sr: u32) -> Option<VocalSpans> {
+    let path = vocal_spans_file(src, src_path)?;
+    let sp = compute_vocal_spans(voc, sr);
+    // write-then-rename so a concurrent vocal_state reader never sees a half-written file
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&sp).ok()?).ok()?;
+    std::fs::rename(&tmp, &path).ok()?;
+    Some(sp)
+}
+
+/// Cached 250 ms vocal spans of a separated track: read `vocal-spans.json`, or compute and
+/// cache it from the cached `vocals.flac` (version checked). None until the stems exist.
+pub fn vocal_spans(src: i64, src_path: &str) -> Option<VocalSpans> {
+    let dir = stem_dir(src, src_path).ok()?;
+    let path = dir.join("vocal-spans.json");
+    if let Ok(data) = std::fs::read(&path) {
+        if let Ok(sp) = serde_json::from_slice::<VocalSpans>(&data) {
+            if sp.version == VOCAL_SPAN_VERSION && (sp.hop_sec - VOCAL_SPAN_HOP_SEC).abs() < 1e-6 && !sp.active.is_empty() {
+                return Some(sp);
+            }
+        }
+    }
+    let voc = dir.join("vocals.flac");
+    if !voc.exists() {
+        return None;
+    }
+    let d = crate::decode::decode_file(&voc).ok()?;
+    let sp = compute_vocal_spans(&d.samples, d.sample_rate);
+    let _ = std::fs::write(&path, serde_json::to_vec(&sp).ok()?);
+    Some(sp)
+}
+
 const KEY_NAMES: [&str; 12] = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 
 fn parse_camelot(c: &str) -> Option<(i32, bool)> {
@@ -712,6 +825,28 @@ mod tests {
         let p = Recipe::parse(&r.path()).unwrap();
         assert_eq!((p.src, p.part, p.bpm, p.semi), (11, Part::Vocals, Some(174.0), -1));
     }
+    #[test]
+    fn vocal_spans_mark_singing_with_250ms_precision() {
+        let sr = 8000u32;
+        let mut v = vec![0f32; sr as usize * 2 * 6]; // 6 s stereo
+        // singing 2.0–3.5 s, silence elsewhere
+        for k in (2.0 * sr as f32) as usize..(3.5 * sr as f32) as usize {
+            let x = 0.3 * ((k as f32) * 0.05).sin();
+            v[2 * k] = x;
+            v[2 * k + 1] = x;
+        }
+        let sp = compute_vocal_spans(&v, sr);
+        assert_eq!(sp.active.len(), 24, "6 s / 0.25 s frames");
+        assert!(!sp.active[0] && !sp.active[7], "silence is not active");
+        assert!(sp.active[8] && sp.active[12], "singing frames are active");
+        assert!(!sp.active[15] && !sp.active[23]);
+        assert!((sp.fraction_in(2.0, 3.0) - 1.0).abs() < 1e-6);
+        assert_eq!(sp.fraction_in(0.0, 1.0), 0.0);
+        // 120 BPM: 2 s bars -> bar 0 silent, bar 1 (2-4 s) active, bar 2 silent
+        let st = sp.bar_state(0.0, 120.0, 3);
+        assert_eq!(st, crate::automix::VocalState::from_active(vec![false, true, false]));
+    }
+
     #[test]
     fn vocal_sections_find_the_hook() {
         // 4 bars intro, 16 verse (quiet mix), 4 gap, 8 chorus (loud mix), 4 outro
