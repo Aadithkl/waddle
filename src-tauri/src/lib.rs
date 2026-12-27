@@ -14,8 +14,11 @@ pub mod profile;
 pub mod winproc;
 mod copilot;
 mod core;
+pub mod audio_out;
 pub mod decode;
 pub mod engine;
+mod limiter;
+mod resample;
 pub mod fx;
 pub mod radio;
 pub mod stream;
@@ -967,7 +970,7 @@ async fn save_settings(core: CoreState<'_>, settings: settings::Settings) -> Res
         let audio_changed = serde_json::to_value(&old.audio).ok() != serde_json::to_value(&settings.audio).ok();
         if audio_changed {
             let info = core.engine.reconfigure(settings.audio.clone())?;
-            core.log("system", format!("Audio output: {} · {} Hz · {} ch", info.device, info.sample_rate, info.channels));
+            core.log("system", format!("Audio output: {} · {} · {} Hz · {} ch · {}", info.device, info.mode, info.sample_rate, info.channels, info.format));
             return Ok(Some(info));
         }
         Ok(None)

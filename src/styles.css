@@ -1244,6 +1244,23 @@ button {
   color: var(--dim2);
   font-size: 11px;
 }
+.out-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  vertical-align: 1px;
+}
+.out-badge.excl {
+  background: color-mix(in srgb, #34d399 22%, transparent);
+  color: #34d399;
+}
+.out-badge.shared {
+  background: color-mix(in srgb, #fbbf24 20%, transparent);
+  color: #fbbf24;
+}
 .ok {
   color: var(--ok);
 }
@@ -1271,6 +1288,10 @@ button {
   border: none;
   position: relative;
   cursor: pointer;
+}
+.toggle:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .toggle span {
   position: absolute;

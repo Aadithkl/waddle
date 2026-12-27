@@ -83,6 +83,8 @@ export type EngineStatus = {
   sample_rate: number;
   master_level: number;
   output: string;
+  /** Actual path opened: "exclusive" or "shared". */
+  output_mode?: string;
   channels: number;
   buffer_size: number | null;
   master_out: [number, number];
@@ -103,6 +105,8 @@ export type AudioConfig = {
   buffer_size: number | null;
   master_out: [number, number] | null;
   cue_out: [number, number] | null;
+  /** "auto" (default DJ profile), "shared" or "exclusive". */
+  output_mode?: string | null;
 };
 
 export type MidiAction =
@@ -148,7 +152,7 @@ export type DeviceInfo = {
   buffer_max: number | null;
 };
 
-export type AudioInfo = { device: string; sample_rate: number; channels: number; buffer_size: number | null; latency_ms: number | null };
+export type AudioInfo = { device: string; sample_rate: number; channels: number; buffer_size: number | null; latency_ms: number | null; mode?: string; format?: string };
 
 export type ControllerStatus = {
   inputs: string[];

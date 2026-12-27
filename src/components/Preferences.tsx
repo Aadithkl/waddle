@@ -86,9 +86,9 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
   );
 }
 
-function Toggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+function Toggle({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
-    <button className={`toggle ${on ? "on" : ""}`} onClick={() => onChange(!on)}>
+    <button type="button" className={`toggle ${on ? "on" : ""}`} disabled={disabled} onClick={() => onChange(!on)}>
       <span />
     </button>
   );
@@ -204,6 +204,36 @@ export function Preferences() {
 
   const latency = draft.audio.buffer_size ? (draft.audio.buffer_size / (draft.audio.sample_rate ?? engine?.sample_rate ?? 48000)) * 1000 : null;
 
+  // Capture Mode: forces the shared Windows mixer so BlueCaster / OBS / loopback
+  // capture can record Waddle, and hot-reopens the stream immediately. Only
+  // `output_mode` is persisted here — other unsaved Preferences edits stay in
+  // the draft so Cancel still discards them.
+  const isWindows = /Windows/i.test(navigator.userAgent);
+  const rawMode = (draft.audio.output_mode ?? "").trim().toLowerCase();
+  const captureOn = rawMode === "shared" || rawMode === "mixer";
+  const setCaptureMode = async (on: boolean) => {
+    const prevMode = draft.audio.output_mode;
+    const nextMode = on ? "shared" : "auto";
+    set((d) => void (d.audio.output_mode = nextMode));
+    setBusy(true);
+    try {
+      const saved = await api.getSettings();
+      saved.audio.output_mode = nextMode;
+      const info = await api.saveSettings(saved);
+      if (info) {
+        toast(`Audio: ${info.device} · ${info.mode === "exclusive" ? "Exclusive" : "Shared"} · ${info.sample_rate} Hz${info.latency_ms ? ` · ${info.latency_ms.toFixed(1)} ms` : ""}`);
+      } else {
+        toast(on ? "Capture Mode on — output uses the shared Windows mixer" : "Capture Mode off — DJ profile (exclusive when the endpoint supports it)");
+      }
+    } catch (e) {
+      toast(`Couldn't switch output mode: ${e}`);
+      set((d) => void (d.audio.output_mode = prevMode));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const modeBadge = engine?.output_mode === "exclusive" ? "EXCL" : engine?.output_mode === "shared" ? "SHARED" : null;
+
   return (
     <div className="modal-bg" onClick={() => setShow(false)}>
       <div className="modal prefs" onClick={(e) => e.stopPropagation()}>
@@ -290,6 +320,12 @@ export function Preferences() {
                 </select>
                 {latency != null && <span className="pref-hint inline">≈ {latency.toFixed(1)} ms</span>}
               </Row>
+              {isWindows && (
+                <Row label="Capture Mode" hint="BlueCaster / OBS / loopback capture — forces the shared Windows mixer so tools can record Waddle">
+                  <Toggle on={captureOn} disabled={busy} onChange={(v) => void setCaptureMode(v)} />
+                  <span className="pref-hint inline">{captureOn ? "Shared" : rawMode === "exclusive" ? "Manual exclusive" : "DJ profile (exclusive if supported)"}</span>
+                </Row>
+              )}
               <h3>Output routing</h3>
               <Row label="Master out">
                 <select
@@ -319,6 +355,14 @@ export function Preferences() {
                 <Toggle on={draft.mixing.limiter} onChange={(v) => set((d) => void (d.mixing.limiter = v))} />
               </Row>
               <div className="pref-status">
+                {modeBadge && (
+                  <span
+                    className={`out-badge ${modeBadge === "EXCL" ? "excl" : "shared"}`}
+                    title={modeBadge === "EXCL" ? "WASAPI exclusive — bypasses the Windows mixer and enhancements" : "Shared Windows mixer — loopback capture tools can record this"}
+                  >
+                    {modeBadge}
+                  </span>
+                )}{" "}
                 Now: {engine?.output} · {engine?.sample_rate} Hz · {engine?.channels} ch · master {pairLabel(engine?.master_out ?? [0, 1])} · headphones{" "}
                 {pairLabel(engine?.cue_out ?? null)}
               </div>

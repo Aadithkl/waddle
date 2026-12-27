@@ -1,8 +1,9 @@
 //! YouTube: keyword search + streaming via yt-dlp, the same approach as RaduTek/YTMusicDL
 //! (metadata from the player response, audio extracted locally) — but native here, so no
-//! Python/ytmusicapi dependency. No API key needed; yt-dlp (and ffmpeg, for the mp3
-//! transcode) must be on PATH. Like the other streamed sources, audio is fetched into
-//! memory only for this session; library rows keep metadata + our analysis.
+//! Python/ytmusicapi dependency. No API key needed; yt-dlp must be on PATH (ffmpeg is only
+//! needed for the MP3 fallback when a video has no AAC stream). Like the other streamed
+//! sources, audio is fetched into memory only for this session; library rows keep metadata
+//! + our analysis.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
@@ -314,40 +315,32 @@ fn cache() -> &'static Cache {
     C.get_or_init(Default::default)
 }
 
-/// The video's audio as mp3 (transcoded by yt-dlp+ffmpeg), fetched once per session.
-pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
-    let id = raw_id(id);
-    if !valid_video_id(id) {
-        return Err(anyhow!("bad YouTube id {id}"));
-    }
-    if let Some(b) = cache().lock().0.get(id) {
-        return Ok(b.clone());
-    }
+/// Only format/filesize rejections justify retrying with the MP3 transcode; a
+/// timeout or network failure is returned as-is instead of doubling the wait.
+fn should_fallback_to_mp3(err: &anyhow::Error) -> bool {
+    let m = err.to_string().to_ascii_lowercase();
+    m.contains("requested format is not available") || m.contains("max-filesize") || m.contains("larger than") || m.contains("no audio file")
+}
+
+/// Run yt-dlp into `dir` with `extra` options and return the audio file it produced.
+fn download_to_dir(extra: &[&str], dir: &std::path::Path, url: &str) -> Result<std::path::PathBuf> {
     let Some(mut argv) = yt_dlp_argv() else {
         return Err(anyhow!("{NO_YTDLP}"));
     };
-    let url = format!("https://www.youtube.com/watch?v={id}");
-    // NOTE: `-o -` streams the SOURCE format (webm/opus) unconverted — yt-dlp skips
-    // postprocessing for stdout pipes, and symphonia then rejects the codec. Download
-    // to a temp file instead so ffmpeg actually transcodes to mp3.
-    let safe: String = id.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-    // unique per invocation: parallel adds/retries of the same id must not share a temp file
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!("waddle-yt-{safe}-{}-{}.mp3", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    struct TempGuard(std::path::PathBuf);
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    // clear a previous attempt's output so the file pick is unambiguous
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let _ = std::fs::remove_file(e.path());
         }
     }
-    let _guard = TempGuard(tmp.clone());
-    for a in ["-x", "--audio-format", "mp3", "--audio-quality", "128K", "--max-filesize", "60M", "-o"] {
+    for a in extra {
         argv.push(a.to_string());
     }
-    argv.push(tmp.to_string_lossy().into_owned());
+    argv.push("-o".into());
+    argv.push(dir.join("audio.%(ext)s").to_string_lossy().into_owned());
     argv.push("--no-warnings".into());
     argv.push("--no-update".into());
-    argv.push(url);
+    argv.push(url.to_string());
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -385,17 +378,58 @@ pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
     };
     let err = t_err.join().unwrap_or_default();
     if !status.success() {
-        let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!("yt-dlp couldn't extract the audio: {}", last_line(&err)));
     }
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.is_file()))
+        .ok_or_else(|| anyhow!("yt-dlp produced no audio file"))
+}
+
+/// The video's original AAC/M4A audio stream, fetched once per session. No lossy
+/// re-encode: Symphonia decodes AAC natively. Symphonia has no Opus decoder, so
+/// webm/Opus is never chosen; videos without an AAC stream fall back to a
+/// high-quality (V0) MP3 transcode (needs ffmpeg).
+pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
+    let id = raw_id(id);
+    if !valid_video_id(id) {
+        return Err(anyhow!("bad YouTube id {id}"));
+    }
+    if let Some(b) = cache().lock().0.get(id) {
+        return Ok(b.clone());
+    }
+    if yt_dlp_argv().is_none() {
+        return Err(anyhow!("{NO_YTDLP}"));
+    }
+    let url = format!("https://www.youtube.com/watch?v={id}");
+    // Download the original m4a/AAC stream into a temp directory instead of
+    // transcoding every track to 128K MP3 (a full lossy generation).
+    let safe: String = id.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    // unique per invocation: parallel adds/retries of the same id must not share a temp file
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("waddle-yt-{safe}-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("couldn't create temp dir: {e}"))?;
+    let _guard = TempDirGuard(dir.clone());
+    let file = match download_to_dir(&["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]", "--max-filesize", "60M"], &dir, &url) {
+        Ok(f) => f,
+        Err(e1) if should_fallback_to_mp3(&e1) => download_to_dir(&["-x", "--audio-format", "mp3", "--audio-quality", "0", "--max-filesize", "60M"], &dir, &url)
+            .map_err(|e2| anyhow!("{e1}; MP3 fallback also failed: {e2}"))?,
+        Err(e1) => return Err(e1),
+    };
     // stat-then-read capped: never load a >60MB file just to reject it
-    let meta_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    let meta_len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     if meta_len > MAX_BYTES {
         return Err(anyhow!("that YouTube audio is too large to stream on a deck (>60 MB)"));
     }
     let mut out = Vec::new();
     use std::io::Read as _;
-    std::fs::File::open(&tmp)
+    std::fs::File::open(&file)
         .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut out))
         .map_err(|e| anyhow!("yt-dlp produced no audio file: {e}"))?;
     if out.len() < 10_000 {
@@ -426,6 +460,17 @@ pub fn fetch_audio(id: &str) -> Result<Arc<Vec<u8>>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mp3_fallback_only_runs_for_format_or_size_rejections() {
+        use anyhow::anyhow;
+        assert!(should_fallback_to_mp3(&anyhow!("yt-dlp couldn't extract the audio: ERROR: [youtube] x: Requested format is not available")));
+        assert!(should_fallback_to_mp3(&anyhow!("yt-dlp couldn't extract the audio: File is larger than max-filesize")));
+        assert!(should_fallback_to_mp3(&anyhow!("yt-dlp produced no audio file")));
+        assert!(!should_fallback_to_mp3(&anyhow!("yt-dlp timed out after 300s")));
+        assert!(!should_fallback_to_mp3(&anyhow!("yt-dlp couldn't extract the audio: Unable to download webpage: network error")));
+        assert!(!should_fallback_to_mp3(&anyhow!("yt-dlp not found. Install it (pip install yt-dlp) and reopen Waddle.")));
+    }
 
     #[test]
     fn flat_entries_become_prefixed_tracks() {
