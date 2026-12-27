@@ -3366,7 +3366,7 @@ mod tests {
     #[test]
     fn limiter_toggle_reprimes_lookahead_latency() {
         let constant = || {
-            let buf = Arc::new(TrackBuf { track_id: 5, samples: Arc::new(vec![0.1f32; 48000 * 5 * 2]), sr: 48000, bpm: 120.0, first_beat: 0.0 });
+            let buf = Arc::new(TrackBuf { track_id: 5, samples: Arc::new(vec![0.1f32; 48000 * 5 * 2]), sr: 48000, bpm: 120.0, first_beat: 0.0, trim: 1.0 });
             buf
         };
         let first_nonzero = |d: &[f32]| d.chunks_exact(2).position(|c| c[0].abs() > 0.01).unwrap();

@@ -504,7 +504,7 @@ mod imp {
                     render_loop(&mut shared, start_rx, thread_stop, fill, on_error);
                     drop(shared);
                     if com_owned {
-                        unsafe { CoUninitialize() };
+                        CoUninitialize();
                     }
                 })
                 .map_err(|e| format!("spawn exclusive audio thread: {e}"))?;
