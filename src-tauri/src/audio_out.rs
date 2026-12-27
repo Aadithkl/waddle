@@ -22,10 +22,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// How Waddle opens the output device.
-/// - `Auto` (the default "DJ profile"): try exclusive WASAPI on Windows, fall
-///   back to shared whenever the endpoint doesn't support it (e.g. Bluetooth).
-/// - `Shared`: always use the Windows shared mixer (cpal) like before.
-/// - `Exclusive`: require exclusive WASAPI; error out if unsupported.
+/// - `Auto` (the default "DJ profile"): concurrent-safe shared Windows mixer,
+///   so videos, browsers, BlueCaster and OBS keep working while Waddle is live.
+/// - `Shared`: same explicit shared mixer.
+/// - `Exclusive`: solo WASAPI exclusive (highest supported rate, bypasses the
+///   Windows mixer) — blocks other apps on that endpoint while Waddle holds it.
 ///
 /// Parsing is lenient: aliases (`direct`, `bit-perfect`) map to `Exclusive`,
 /// and unknown/blank values fall back to `Auto`.
@@ -113,18 +114,23 @@ pub fn rate_candidates(explicit: Option<u32>, mix_rate: Option<u32>) -> Vec<u32>
     v
 }
 
-pub fn plan_output(mode: OutputMode, stereo_only: bool, windows: bool, virtual_endpoint: bool) -> OutputPlan {
-    if mode == OutputMode::Shared {
+/// Pure output-mode policy:
+/// - `auto` and `shared` always use the shared mixer — concurrent-safe, so
+///   other apps and loopback capture keep working while Waddle is live (this
+///   also covers virtual cables like VB-Cable / CABLE Input);
+/// - `exclusive` (opt-in solo hi-fi) requires Windows + a stereo endpoint (no
+///   `cue_out`, `master_out` untouched or `[0,1]`); otherwise the caller gets a
+///   specific error instead of silently losing cue output. `_virtual_endpoint`
+///   does not block an explicit exclusive request.
+pub fn plan_output(mode: OutputMode, stereo_only: bool, windows: bool, _virtual_endpoint: bool) -> OutputPlan {
+    if mode != OutputMode::Exclusive {
         return OutputPlan::Shared;
     }
     if !windows {
-        return if mode == OutputMode::Exclusive { OutputPlan::Unavailable } else { OutputPlan::Shared };
+        return OutputPlan::Unavailable;
     }
     if !stereo_only {
-        return if mode == OutputMode::Exclusive { OutputPlan::UnsupportedCue } else { OutputPlan::Shared };
-    }
-    if mode == OutputMode::Auto && virtual_endpoint {
-        return OutputPlan::Shared;
+        return OutputPlan::UnsupportedCue;
     }
     OutputPlan::TryExclusive
 }
@@ -819,17 +825,18 @@ mod tests {
     fn output_plan_covers_every_mode_and_routing() {
         use OutputMode::{Auto, Exclusive, Shared};
         use OutputPlan::{Shared as PathShared, TryExclusive, Unavailable, UnsupportedCue};
-        // Windows: stereo endpoints only can go exclusive
-        assert_eq!(plan_output(Auto, true, true, false), TryExclusive);
+        // Auto and shared are always concurrent-safe shared mixer, even on Windows
+        // stereo endpoints (so videos/browsers/BlueCaster keep working while Waddle is live)
+        assert_eq!(plan_output(Auto, true, true, false), PathShared);
         assert_eq!(plan_output(Auto, false, true, false), PathShared);
         assert_eq!(plan_output(Shared, true, true, false), PathShared);
         assert_eq!(plan_output(Shared, false, true, false), PathShared);
-        assert_eq!(plan_output(Exclusive, true, true, false), TryExclusive);
-        assert_eq!(plan_output(Exclusive, false, true, false), UnsupportedCue);
-        // Virtual cables stay shared in auto unless exclusive is explicitly requested
         assert_eq!(plan_output(Auto, true, true, true), PathShared);
         assert_eq!(plan_output(Auto, false, true, true), PathShared);
         assert_eq!(plan_output(Shared, true, true, true), PathShared);
+        // Explicit exclusive: Windows stereo only; virtual cables allowed if explicitly requested
+        assert_eq!(plan_output(Exclusive, true, true, false), TryExclusive);
+        assert_eq!(plan_output(Exclusive, false, true, false), UnsupportedCue);
         assert_eq!(plan_output(Exclusive, true, true, true), TryExclusive);
         // Other platforms never try exclusive
         assert_eq!(plan_output(Auto, true, false, false), PathShared);

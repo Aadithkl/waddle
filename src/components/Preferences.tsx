@@ -204,16 +204,16 @@ export function Preferences() {
 
   const latency = draft.audio.buffer_size ? (draft.audio.buffer_size / (draft.audio.sample_rate ?? engine?.sample_rate ?? 48000)) * 1000 : null;
 
-  // Capture Mode: forces the shared Windows mixer so BlueCaster / OBS / loopback
-  // capture can record Waddle, and hot-reopens the stream immediately. Only
-  // `output_mode` is persisted here — other unsaved Preferences edits stay in
-  // the draft so Cancel still discards them.
+  // Output mode: shared (default) mixes with other apps and is capturable by
+  // BlueCaster/OBS; exclusive is solo hi-fi and blocks other apps on the device.
+  // Only `output_mode` is persisted here and the stream hot-reopens immediately
+  // — other unsaved Preferences edits stay in the draft so Cancel still discards them.
   const isWindows = /Windows/i.test(navigator.userAgent);
   const rawMode = (draft.audio.output_mode ?? "").trim().toLowerCase();
-  const captureOn = rawMode === "shared" || rawMode === "mixer";
-  const setCaptureMode = async (on: boolean) => {
+  const exclusiveOn = ["exclusive", "direct", "bitperfect", "bit-perfect"].includes(rawMode);
+  const setOutputMode = async (mode: "shared" | "exclusive") => {
     const prevMode = draft.audio.output_mode;
-    const nextMode = on ? "shared" : "auto";
+    const nextMode = mode === "exclusive" ? "exclusive" : "auto";
     set((d) => void (d.audio.output_mode = nextMode));
     setBusy(true);
     try {
@@ -221,9 +221,9 @@ export function Preferences() {
       saved.audio.output_mode = nextMode;
       const info = await api.saveSettings(saved);
       if (info) {
-        toast(`Audio: ${info.device} · ${info.mode === "exclusive" ? "Exclusive" : "Shared"} · ${info.sample_rate} Hz${info.latency_ms ? ` · ${info.latency_ms.toFixed(1)} ms` : ""}`);
+        toast(`Audio: ${info.device} · ${info.mode === "exclusive" ? "Exclusive (solo)" : "Shared"} · ${info.sample_rate} Hz${info.latency_ms ? ` · ${info.latency_ms.toFixed(1)} ms` : ""}`);
       } else {
-        toast(on ? "Capture Mode on — output uses the shared Windows mixer" : "Capture Mode off — DJ profile (exclusive when the endpoint supports it)");
+        toast(mode === "exclusive" ? "Exclusive output on — other apps on this device will be blocked" : "Shared output — other apps and capture tools can use the device");
       }
     } catch (e) {
       toast(`Couldn't switch output mode: ${e}`);
@@ -321,9 +321,11 @@ export function Preferences() {
                 {latency != null && <span className="pref-hint inline">≈ {latency.toFixed(1)} ms</span>}
               </Row>
               {isWindows && (
-                <Row label="Capture Mode" hint="BlueCaster / OBS / loopback capture — forces the shared Windows mixer so tools can record Waddle">
-                  <Toggle on={captureOn} disabled={busy} onChange={(v) => void setCaptureMode(v)} />
-                  <span className="pref-hint inline">{captureOn ? "Shared" : rawMode === "exclusive" ? "Manual exclusive" : "DJ profile (exclusive if supported)"}</span>
+                <Row label="Output mode" hint="Shared mixes with videos, browsers, BlueCaster and OBS while Waddle is live. Exclusive is bit-perfect at the highest supported rate but blocks other apps on this device while Waddle is open.">
+                  <select value={exclusiveOn ? "exclusive" : "shared"} disabled={busy} onChange={(e) => void setOutputMode(e.target.value as "shared" | "exclusive")}>
+                    <option value="shared">Shared — play nicely with other apps (default)</option>
+                    <option value="exclusive">Exclusive — solo hi-fi, blocks other apps</option>
+                  </select>
                 </Row>
               )}
               <h3>Output routing</h3>
