@@ -93,6 +93,25 @@ pub fn is_virtual_cable(name: &str) -> bool {
 ///   otherwise uses shared;
 /// - `exclusive` requires Windows + stereo endpoint, otherwise the caller gets
 ///   a specific error instead of silently losing cue output.
+/// Candidate exclusive-mode sample rates, highest first. An explicit setting
+/// wins; otherwise all standard rates (384 → 32 kHz, plus the endpoint's mix
+/// rate) are offered in descending order so the DJ profile uses the highest
+/// rate the DAC accepts and steps down only when the endpoint rejects one.
+pub fn rate_candidates(explicit: Option<u32>, mix_rate: Option<u32>) -> Vec<u32> {
+    if let Some(r) = explicit {
+        return if r > 0 { vec![r] } else { Vec::new() };
+    }
+    let mut v: Vec<u32> = vec![384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000];
+    if let Some(m) = mix_rate.filter(|m| *m > 0) {
+        if !v.contains(&m) {
+            v.push(m);
+        }
+    }
+    v.sort_by(|a, b| b.cmp(a));
+    v.dedup();
+    v
+}
+
 pub fn plan_output(mode: OutputMode, stereo_only: bool, windows: bool, virtual_endpoint: bool) -> OutputPlan {
     if mode == OutputMode::Shared {
         return OutputPlan::Shared;
@@ -704,21 +723,8 @@ mod imp {
     /// Pick (format, rate): an explicit rate first, else 48 kHz (DJ house rate),
     /// then 44.1 kHz, the device mix rate, and higher rates if that's all it offers.
     unsafe fn pick_format(client: &IAudioClient, want_rate: Option<u32>, mix_rate: Option<u32>) -> Option<(PcmFormat, u32)> {
-        let mut rates: Vec<u32> = Vec::new();
-        if let Some(r) = want_rate {
-            rates.push(r);
-        } else {
-            rates.extend([48_000, 44_100]);
-            if let Some(m) = mix_rate {
-                rates.push(m);
-            }
-            rates.extend([96_000, 88_200, 192_000, 176_400, 384_000, 32_000]);
-        }
-        rates.dedup();
-        for rate in rates {
-            if rate == 0 {
-                continue;
-            }
+        // Highest rate first (384 → 32 kHz), best word length first at each rate.
+        for rate in super::rate_candidates(want_rate, mix_rate) {
             for fmt in PcmFormat::CANDIDATES {
                 let wfx = wave_format(rate, fmt);
                 if supports_exclusive(client, &wfx) {
@@ -829,6 +835,19 @@ mod tests {
         assert_eq!(plan_output(Shared, false, false, false), PathShared);
         assert_eq!(plan_output(Exclusive, true, false, false), Unavailable);
         assert_eq!(plan_output(Exclusive, false, false, false), Unavailable);
+    }
+
+    #[test]
+    fn rate_candidates_are_highest_first_and_honour_explicit_settings() {
+        let auto = rate_candidates(None, Some(48_000));
+        assert_eq!(auto.first().copied(), Some(384_000));
+        assert!(auto.windows(2).all(|w| w[0] >= w[1]), "not descending: {auto:?}");
+        assert!(auto.contains(&192_000) && auto.contains(&96_000) && auto.contains(&44_100));
+        let odd = rate_candidates(None, Some(64_000));
+        assert_eq!(odd.first().copied(), Some(384_000));
+        assert!(odd.contains(&64_000));
+        assert_eq!(rate_candidates(Some(96_000), Some(48_000)), vec![96_000]);
+        assert!(rate_candidates(Some(0), None).is_empty());
     }
 
     #[test]

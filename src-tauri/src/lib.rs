@@ -15,6 +15,7 @@ pub mod audio_out;
 pub mod decode;
 pub mod engine;
 mod limiter;
+mod quality;
 mod resample;
 pub mod fx;
 pub mod radio;

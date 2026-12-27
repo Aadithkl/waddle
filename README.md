@@ -43,7 +43,7 @@ Waddle's playback path is the same on macOS and Windows; the Windows build adds 
 
 | Value | Behaviour |
 |---|---|
-| `auto` (default) | On Windows, try **WASAPI exclusive** first (bypasses the Windows mixer, APOs and enhancements, negotiates 32-bit float / 32-bit / 24-bit (32-bit container or 3-byte packed) / 16-bit PCM at 48 kHz, else 44.1 kHz or a higher rate the endpoint accepts, with TPDF dither on integer formats). Works for laptop speakers, 3.5 mm jacks and USB DACs; endpoints that reject exclusive mode — Bluetooth A2DP, some DSP stacks — fall back to the shared mixer automatically. |
+| `auto` (default) | On Windows, try **WASAPI exclusive** first (bypasses the Windows mixer, APOs and enhancements) at the **highest sample rate the endpoint accepts** — tries 384, 352.8, 192, 176.4, 96, 88.2, 48, 44.1, 32 kHz in descending order (or the explicit `audio.sample_rate` setting) — and the best word length at that rate: 32-bit float → 32-bit → 24-in-32 → 24-bit packed → 16-bit PCM, with TPDF dither on integer formats. Works for laptop speakers, 3.5 mm jacks and USB DACs; endpoints that reject exclusive mode — Bluetooth A2DP, some DSP stacks — fall back to the shared mixer automatically (shared mode uses the Windows endpoint's mix rate). |
 | `shared` | Always use the Windows shared mixer through `cpal` (32-bit float, endpoint default rate). In shared mode Waddle also prefers a Bluetooth device's stereo `Headphones (…)` A2DP endpoint over its mono `Headset (…)` hands-free endpoint. |
 | `exclusive` | Require exclusive WASAPI; report an error if the endpoint doesn't allow it. |
 
@@ -68,6 +68,8 @@ The two API providers run Waddle's own tool-calling loop: Waddle sends the DJ sy
 ## Free music sources
 
 The **Free sources** browser searches Audius, the Internet Archive, Jamendo (needs a free `JAMENDO_CLIENT_ID` env var) and YouTube (original AAC stream via yt-dlp, decoded without re-encoding, MP3 fallback) — one search, all sources, results stream in as each answers. Tracks from all four stream into memory for the session (library rows keep the metadata and analysis), and the AI can search and queue them with the `search_*` / `add_from_*` MCP tools. Tracks under 30 seconds are transition samples: they are tagged genre **Transition sample**, badged as such in the library, and saved as files in `~/Music/Waddle/Transition samples/` (sampler `list` shows that folder with each file's embedded tags — genre/title/artist/album — so the AI can tell them apart; files picked from Downloads for a sampler pad are copied there and tagged whatever their length, originals kept). Downloads is not a library search folder — individual files from it still import, but the folder itself is never scanned or listed.
+
+**Source quality:** every search result carries a `quality` object (`grade`: `lossless`/`high`/`good`/`ok`/`low`, `lossless`, `bitrate_kbps`, `label`, `low_quality`) and add responses return the measured quality. Audius streams MP3 ~320 kbps (measured on add); Jamendo requests **FLAC** first, then MP3 VBR ~192 kbps, then the 96 kbps fallback; the Internet Archive sorts lossless files (FLAC/WAV/AIFF/ALAC) first and rejects lossy files below 128 kbps; YouTube fetches the original AAC/m4a stream with a gated MP3 V0 fallback. The `add_from_*` MCP tools **skip** low-quality lossy streams (<128 kbps) and return `ok: false, skipped: true, low_quality: true` with a message telling the AI to pick a higher-quality result instead.
 
 ## Run from source
 
