@@ -2325,7 +2325,11 @@ impl Core {
         if exact || !vibe {
             return None;
         }
-        let id = automix::pick_opener(&self.lib.all(), brief)?;
+        // Never open with what is already on a deck or played in this set; pick_opener also
+        // soft-penalizes recently/heavily played tracks so the same brief rotates openers.
+        let mut exclude: Vec<i64> = self.dj.lock().history.clone();
+        exclude.extend(st.decks.iter().filter_map(|d| d.track_id));
+        let id = automix::pick_opener(&self.lib.all(), brief, &exclude)?;
         {
             let mut dj = self.dj.lock();
             dj.queue.clear();
@@ -2397,7 +2401,7 @@ impl Core {
             }
         }
         self.engine.send(Cmd::CancelTransition);
-        self.log("system", "Queue cleared — fresh start (plans, brief and played history reset; current song keeps playing)");
+        self.log("system", "Fresh start - queue, plans, brief, played history and AI chat reset; next AI request starts a new session (current song keeps playing)");
     }
 
     pub fn skip(&self) -> Result<String> {

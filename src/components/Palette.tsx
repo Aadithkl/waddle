@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
-import { api, revealSong, exportPlaylist, importFilesDialog, importFolderDialog, bpmClose, stemPart, camelotCompatible, fmtTime, nSongs, toast, Track, useArtwork, usePlaylists, useStore } from "../lib/api";
+import { api, freshStart, revealSong, exportPlaylist, importFilesDialog, importFolderDialog, bpmClose, stemPart, camelotCompatible, fmtTime, nSongs, toast, Track, useArtwork, usePlaylists, useStore } from "../lib/api";
 import { sendToDeck } from "../lib/drag";
 import { toggleAI, useLayout } from "../lib/layout";
 import { quickTransition } from "./Mixer";
@@ -57,7 +57,7 @@ const ACTIONS: Action[] = [
       const ui = st().ui;
       return !!(ui?.queue.length || ui?.brief || ui?.autopilot || ui?.history.length);
     },
-    run: () => api.queueFresh().then(() => toast("Fresh start — queue cleared")),
+    run: () => freshStart(),
   },
   { id: "sampler", label: "Sampler", icon: "grid", run: () => useSamplerOpen.setState((s) => ({ open: !s.open })) },
   { id: "waves", label: "Big waveforms", icon: "waves", run: () => useLayout.setState((s) => ({ waves: !s.waves })) },

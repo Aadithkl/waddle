@@ -8,7 +8,7 @@ import { useLayout, useSetEnd } from "../lib/layout";
 import { ActBtn, Hl, Icon, Popover, pressable, type IconName } from "./ui";
 import { TapTempo } from "./TapTempo";
 import { SongInfo } from "./SongInfo";
-import { api, bpmClose, camelotCompatible, hardMix, nSongs, smoothOrder, fmtTime, livePos, importFilesDialog, importFolderDialog, exportPlaylist, toast, Track, refreshLibrary, usePlaylists, useStore, View } from "../lib/api";
+import { api, freshStart, bpmClose, camelotCompatible, hardMix, nSongs, smoothOrder, fmtTime, livePos, importFilesDialog, importFolderDialog, exportPlaylist, toast, Track, refreshLibrary, usePlaylists, useStore, View } from "../lib/api";
 import { SmartEditor } from "./Playlists";
 
 /** Library row height: compact rows fit more songs (Preferences › Appearance). */
@@ -993,7 +993,7 @@ export function Browser() {
           </ActBtn>
         )}
         {view === "queue" && rows.length > 0 && (
-          <ConfirmChip icon="trash" label="Start fresh" ask="Clear queue & start fresh?" title="Clear the AI queue, deck queues, plans and brief, and reset the played history — the song on air keeps playing" run={() => api.queueFresh().then(() => toast("Fresh start — queue cleared"))} />
+          <ConfirmChip icon="trash" label="Start fresh" ask="Clear queue & start fresh?" title="Clear the AI queue, deck queues, plans, brief, played history and AI chat - next request is a new AI session; the song on air keeps playing" run={() => freshStart()} />
         )}
       </div>
       {(view === "queue" || view === "history") && <SetFlow />}

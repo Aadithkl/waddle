@@ -536,6 +536,9 @@ fn run_claude(core: Arc<Core>, prompt: String, label: &'static str) {
         let mut ok = false;
         if let Some(out) = child.stdout.take() {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if core.dj.lock().agent_cancel {
+                    break;
+                }
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 match v["type"].as_str() {
                     Some("system") if v["subtype"] == "init" => {
@@ -581,23 +584,26 @@ fn run_claude(core: Arc<Core>, prompt: String, label: &'static str) {
         }
         let status = child.wait();
         let mut dj = core.dj.lock();
+        let cancelled = dj.agent_cancel;
         dj.agent_running = false;
         dj.agent_pid = None;
         dj.agent_cancel = false;
         let success = ok && status.map(|s| s.success()).unwrap_or(false);
         if success {
             dj.agent_failures = 0;
-        } else {
+        } else if !cancelled {
             dj.agent_failures += 1;
         }
         drop(dj);
-        if !success {
-            let err = stderr_buf.lock().clone();
-            if !err.trim().is_empty() {
-                core.log("error", format!("Claude Code: {}", err.trim().lines().last().unwrap_or("")));
+        if !cancelled {
+            if !success {
+                let err = stderr_buf.lock().clone();
+                if !err.trim().is_empty() {
+                    core.log("error", format!("Claude Code: {}", err.trim().lines().last().unwrap_or("")));
+                }
+            } else {
+                core.log("system", "AI DJ is done planning — it will be called again when the queue runs low.");
             }
-        } else {
-            core.log("system", "AI DJ is done planning — it will be called again when the queue runs low.");
         }
     });
 }
@@ -811,6 +817,9 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
         let mut oc = OcState::default();
         if let Some(out) = child.stdout.take() {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if core.dj.lock().agent_cancel {
+                    break;
+                }
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 for (kind, msg) in parse_opencode_line(&v, &mut oc) {
                     core.log(kind, msg);
@@ -819,23 +828,26 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
         }
         let status = child.wait();
         let mut dj = core.dj.lock();
+        let cancelled = dj.agent_cancel;
         dj.agent_running = false;
         dj.agent_pid = None;
         dj.agent_cancel = false;
         let success = oc.saw_stop && !oc.saw_error && status.map(|s| s.success()).unwrap_or(false);
         if success {
             dj.agent_failures = 0;
-        } else {
+        } else if !cancelled {
             dj.agent_failures += 1;
         }
         drop(dj);
-        if !success {
-            let err = stderr_buf.lock().clone();
-            if !err.trim().is_empty() {
-                core.log("error", format!("OpenCode: {}", err.trim().lines().last().unwrap_or("")));
+        if !cancelled {
+            if !success {
+                let err = stderr_buf.lock().clone();
+                if !err.trim().is_empty() {
+                    core.log("error", format!("OpenCode: {}", err.trim().lines().last().unwrap_or("")));
+                }
+            } else {
+                core.log("system", "AI DJ is done planning — it will be called again when the queue runs low.");
             }
-        } else {
-            core.log("system", "AI DJ is done planning — it will be called again when the queue runs low.");
         }
     });
 }
@@ -1057,16 +1069,18 @@ fn run_api(core: Arc<Core>, prompt: String, label: &'static str, compatible: boo
             }
         }
         let mut dj = core.dj.lock();
+        let cancelled = dj.agent_cancel;
         dj.agent_running = false;
         dj.agent_pid = None;
+        dj.agent_cancel = false;
         let success = saw_stop && !saw_error;
         if success {
             dj.agent_failures = 0;
-        } else {
+        } else if !cancelled {
             dj.agent_failures += 1;
         }
         drop(dj);
-        if success {
+        if success && !cancelled {
             core.log("system", "AI DJ is done planning — it will be called again when the queue runs low.");
         }
     });
@@ -1075,6 +1089,8 @@ fn run_api(core: Arc<Core>, prompt: String, label: &'static str, compatible: boo
 pub fn stop(core: &Core) {
     let pid = core.dj.lock().agent_pid;
     if let Some(pid) = pid {
+        // Mark it cancelled first so the worker suppresses late output/error logs.
+        core.dj.lock().agent_cancel = true;
         #[cfg(unix)]
         let _ = Command::new("kill").arg(pid.to_string()).status();
         #[cfg(windows)] // /T: the claude .cmd shim spawns a node child; kill the whole tree

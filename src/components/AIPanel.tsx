@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, stemPart, fmtTime, revealSong as reveal, toast, trackName, useArtwork, useStore, type LogEntry, type Track } from "../lib/api";
+import { api, freshStart, stemPart, fmtTime, revealSong as reveal, toast, trackName, useArtwork, useStore, type LogEntry, type Track } from "../lib/api";
 import { Icon } from "./ui";
 import { toggleAI, useLayout } from "../lib/layout";
 import { useDropOver } from "../lib/drag";
@@ -305,27 +305,36 @@ export function AIPanel() {
   return (
     <div className={`ai-panel ${dropOver ? "drop-over" : ""}`} data-drop="ai">
       <div className="ai-head">
-        <img className="ai-avatar" src="/penguin.svg" alt="" />
-        <div className="ai-id">
-          <div className="ai-name">AI DJ</div>
-          <div className="ai-status">
-            <span className={`dot ${ui?.following ? "following" : status}`} />
-            {ui?.following ? "Following your mix" : status === "planning" ? "Planning the set…" : status === "connected" ? "AI ready" : "No AI connected"}
+        <div className="ai-head-top">
+          <img className="ai-avatar" src="/penguin.svg" alt="" />
+          <div className="ai-id">
+            <div className="ai-name">AI DJ</div>
+            <div className="ai-status">
+              <span className={`dot ${ui?.following ? "following" : status}`} />
+              {ui?.following ? "Following your mix" : status === "planning" ? "Planning the set..." : status === "connected" ? "AI ready" : "No AI connected"}
+            </div>
+          </div>
+          <div className="ai-head-tools">
+            <button className="ai-connect" title="Connect your AI" aria-label="Connect your AI" onClick={() => setShowConnect(true)}>
+              <Icon name="plug" size={14} />
+            </button>
+            <button className="ai-connect" title="Minimize (A)" aria-label="Minimize the AI DJ" onClick={toggleAI}>
+              <Icon name="chevronsRight" size={14} />
+            </button>
           </div>
         </div>
         <div className="ai-actions">
           {armed && (
-            <button className="hbtn" data-ai="mixnow" title="Mix into the next track now" onClick={() => api.quickTransition().catch((e) => toast(String(e)))}>
+            <button className="hbtn mix-now" data-ai="mixnow" title="Mix into the next track now" onClick={() => api.quickTransition().catch((e) => toast(String(e)))}>
               <Icon name="next" size={13} /> <span>Mix now</span>
             </button>
           )}
           <select
             className="hbtn style-family"
-            title="Set style preference — re-plans queued transitions (the armed mix keeps playing)"
-            aria-label="Set style preference"
+            title="DJ style profile - re-plans queued transitions (the armed mix keeps playing)"
+            aria-label="DJ style profile"
             value={family}
             onChange={(e) => changeFamily(e.target.value)}
-            style={{ padding: "0 6px", height: 28 }}
           >
             <option value="auto">Auto</option>
             <option value="hypnotic">Hypnotic Blend</option>
@@ -333,7 +342,7 @@ export function AIPanel() {
             <option value="open_format">Open-Format</option>
             <option value="selector">Selector</option>
           </select>
-          <button className="hbtn" title="Clear queue and start fresh (plans, brief and played history reset; current song keeps playing)" aria-label="Clear queue and start fresh" onClick={() => api.queueFresh().then(() => toast("Fresh start — queue cleared")).catch((e) => toast(String(e)))}>
+          <button className="hbtn" title="Fresh start: clear queue, plans, brief, played history and AI chat; next request starts a new AI session (current song keeps playing)" aria-label="Clear queue and start fresh" onClick={() => freshStart().catch((e) => toast(String(e)))}>
             <Icon name="trash" size={13} /> <span>Fresh</span>
           </button>
           {playing ? (
@@ -345,12 +354,6 @@ export function AIPanel() {
               <Icon name="play" size={12} /> <span>Start</span>
             </button>
           )}
-          <button className="ai-connect" title="Connect your AI" onClick={() => setShowConnect(true)}>
-            <Icon name="plug" size={14} />
-          </button>
-          <button className="ai-connect" title="Minimize (A)" aria-label="Minimize the AI DJ" onClick={toggleAI}>
-            <Icon name="chevronsRight" size={14} />
-          </button>
         </div>
       </div>
 

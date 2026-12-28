@@ -1815,13 +1815,27 @@ fn brief_zone(brief: &str) -> Option<(f64, f64)> {
 }
 
 /// The opener the app starts at once when a set is asked for, so music never waits for the AI:
-/// in the brief's (first) tempo zone, keyword matches, a warm-up energy; never a stem.
-pub fn pick_opener(candidates: &[Track], brief: &str) -> Option<i64> {
-    let words: Vec<String> = brief.to_lowercase().split_whitespace().filter(|w| w.len() > 3).map(|s| s.to_string()).collect();
+/// in the brief's (first) tempo zone, keyword matches, a warm-up energy; never a stem, and
+/// never an excluded/current track. Recently or heavily played tracks are soft-penalized so
+/// repeating the same brief rotates through the library instead of replaying one opener.
+pub fn pick_opener(candidates: &[Track], brief: &str, exclude: &[i64]) -> Option<i64> {
+    let words: Vec<String> = brief
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 3)
+        .map(|s| s.to_string())
+        .collect();
     let zone = brief_zone(brief);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     candidates
         .iter()
-        .filter(|t| t.status == "ok" && t.bpm.is_some() && !matches!(t.genre.as_str(), "Vocals" | "Instrumental") && !t.comment.starts_with("Stem:"))
+        .filter(|t| {
+            t.status == "ok"
+                && t.bpm.is_some()
+                && !matches!(t.genre.as_str(), "Vocals" | "Instrumental")
+                && !t.comment.starts_with("Stem:")
+                && !exclude.contains(&t.id)
+        })
         .map(|t| {
             let bpm = t.bpm.unwrap_or(0.0);
             let mut score = 0.0f32;
@@ -1831,8 +1845,25 @@ pub fn pick_opener(candidates: &[Track], brief: &str) -> Option<i64> {
                 }
             }
             let hay = format!("{} {} {} {} {}", t.title, t.artist, t.genre, t.comment, t.path).to_lowercase();
-            score += words.iter().filter(|w| hay.contains(w.as_str())).count() as f32 * 2.0;
+            // whole-word keyword hits ("electro" matches Electro, not Electronic)
+            let hits = words
+                .iter()
+                .filter(|w| hay.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w.as_str()))
+                .count();
+            score += hits as f32 * 2.0;
             score -= (t.energy.unwrap_or(5.0) - 5.5).abs() * 0.6;
+            // Rotate openers: let the same track come back later, not on every fresh request.
+            if t.plays > 0 {
+                score -= 0.35 * t.plays.min(6) as f32;
+            }
+            if let Some(last) = t.last_played {
+                let age = now.saturating_sub(last);
+                if age < 3600 {
+                    score -= 2.5;
+                } else if age < 86_400 {
+                    score -= 0.8;
+                }
+            }
             (t.id, score)
         })
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
@@ -1996,8 +2027,28 @@ mod tests {
     fn a_set_request_opens_in_its_first_genre() {
         let t = |id: i64, bpm: f64, energy: f32, genre: &str| Track { id, bpm: Some(bpm), energy: Some(energy), genre: genre.into(), status: "ok".into(), ..Default::default() };
         let lib = vec![t(1, 117.0, 5.5, ""), t(2, 124.0, 5.8, ""), t(3, 174.0, 5.5, ""), t(4, 124.0, 5.5, "Vocals")];
-        assert_eq!(pick_opener(&lib, "warm up with house then drum & bass"), Some(2));
-        assert_eq!(pick_opener(&lib, "drum and bass, then house"), Some(3));
+        assert_eq!(pick_opener(&lib, "warm up with house then drum & bass", &[]), Some(2));
+        assert_eq!(pick_opener(&lib, "drum and bass, then house", &[]), Some(3));
+    }
+
+    #[test]
+    fn pick_opener_skips_excluded_and_rotates_recent_openers() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let t = |id: i64, energy: f32, plays: u32, last_played: Option<i64>| Track {
+            id, bpm: Some(128.0), energy: Some(energy), genre: "Electro".into(), status: "ok".into(), plays, last_played, ..Default::default()
+        };
+        // #1 is the best fresh match; #2 is the next fresh match; #3 has the best energy fit
+        // but has been played many times and just now, so it must not open the set again.
+        let lib = vec![t(1, 5.5, 0, None), t(2, 5.8, 0, None), t(3, 5.6, 9, Some(now - 60))];
+        assert_eq!(pick_opener(&lib, "electro mix", &[]), Some(1), "recently overplayed opener loses to a fresh one");
+        assert_eq!(pick_opener(&lib, "electro mix", &[1]), Some(2), "the current/played track is excluded");
+        assert_eq!(pick_opener(&lib, "electro mix", &[1, 2, 3]), None);
+        // Whole-word keyword matching: Electronic does not satisfy an Electro brief.
+        let mut elec = t(4, 5.5, 0, None);
+        elec.genre = "Electronic rock".into();
+        let only_elec = vec![elec];
+        let lib2 = vec![t(5, 6.8, 0, None), only_elec[0].clone()];
+        assert_eq!(pick_opener(&lib2, "electro mix", &[]), Some(5));
     }
     #[test]
     fn a_quick_mix_waits_for_the_end_of_the_drop_not_the_middle() {

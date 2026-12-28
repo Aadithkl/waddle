@@ -751,10 +751,24 @@ export async function importFolderDialog() {
   if (typeof dir === "string") await importMusic([dir]);
 }
 
+/** Fresh start: clear queue/plans/brief/played history and the AI chat; next request is a new AI session. */
+export async function freshStart() {
+  await api.queueFresh();
+  const [log, ui] = await Promise.all([api.getLog(), api.getState()]);
+  useStore.setState({ log, ui, uiAt: performance.now() });
+  toast("Fresh start - queue cleared, AI session reset");
+}
+
 let libTimer: number | undefined;
 export async function initStore() {
   await listen<UiState>("dj://state", (e) => useStore.setState({ ui: e.payload, uiAt: performance.now() }));
-  await listen<LogEntry>("dj://log", (e) => useStore.setState((s) => ({ log: [...s.log.slice(-400), e.payload] })));
+  await listen<LogEntry>("dj://log", (e) =>
+    useStore.setState((s) => {
+      const last = s.log[s.log.length - 1];
+      if (last && last.ts === e.payload.ts && last.kind === e.payload.kind && last.text === e.payload.text) return s;
+      return { log: [...s.log.slice(-400), e.payload] };
+    }),
+  );
   await listen<{ device: string; reason: string; undoable: boolean }>("audio://switched", (e) => {
     const p = e.payload;
     if (p.undoable)

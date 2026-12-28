@@ -6997,3 +6997,258 @@ button.match:not(:disabled):hover { filter: brightness(1.25); }
   min-height: 0;
   overflow-y: auto;
 }
+
+/* ---- v1.2: two-row AI header, compact top cards and more room for the library/chat ---- */
+.ai-head {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 7px 10px 8px;
+}
+.ai-head-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.ai-head-top .ai-id {
+  flex: 1;
+  min-width: 0;
+}
+.ai-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.ai-head-tools .ai-connect {
+  width: 26px;
+  height: 26px;
+}
+.ai-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+  flex: 1 1 100%;
+}
+.ai-actions > * {
+  flex: none;
+}
+.ai-actions .hbtn {
+  height: 27px;
+  padding: 0 10px;
+  flex: none;
+}
+.ai-actions .style-family {
+  flex: 1 1 92px;
+  width: auto;
+  min-width: 92px;
+  max-width: 156px;
+  padding: 0 6px;
+}
+.ai-actions .hbtn.mix-now {
+  background: color-mix(in srgb, var(--accent) 20%, var(--raised));
+  color: var(--text);
+}
+.ai-actions .hbtn.mix-now:hover {
+  background: color-mix(in srgb, var(--accent) 30%, var(--raised));
+}
+@container (max-width: 340px) {
+  .hbtn span {
+    display: inline;
+  }
+}
+@container (max-width: 286px) {
+  .hbtn span {
+    display: none;
+  }
+}
+
+/* slightly slimmer docked chat column (~2.5%) */
+.workspace > .ai-panel {
+  flex-basis: clamp(332px, 23.4vw, 430px) !important;
+}
+@media (min-width: 1101px) {
+  .lower:not(.docked) {
+    grid-template-columns: clamp(144px, 11.7vw, 198px) minmax(0, 1fr) clamp(292px, 26.3vw, 458px);
+  }
+}
+@media (max-width: 1100px) {
+  .lower:not(.docked) {
+    grid-template-columns: 124px minmax(0, 1fr) clamp(244px, 25.6vw, 292px);
+  }
+}
+
+/* smaller Now/Next cards above the feed, so the conversation starts higher */
+.workspace > .ai-panel .now-card {
+  margin: 3px 10px 4px;
+  padding: 7px 10px;
+  border-radius: 12px;
+}
+.workspace > .ai-panel .now-main {
+  gap: 10px;
+}
+.workspace > .ai-panel .now-art {
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+}
+.workspace > .ai-panel .now-title {
+  font-size: 13px;
+}
+.workspace > .ai-panel .now-artist {
+  font-size: 11.5px;
+  margin-top: 1px;
+}
+.workspace > .ai-panel .now-bar {
+  margin-top: 7px;
+}
+.workspace > .ai-panel .now-next {
+  margin-top: 6px;
+  font-size: 11px;
+}
+.workspace > .ai-panel .next-card {
+  margin: 4px 10px 0;
+  padding: 7px 10px;
+  border-radius: 10px;
+}
+.workspace > .ai-panel .now-card + .next-card {
+  margin: 4px 10px 0;
+}
+.workspace > .ai-panel .next-track {
+  margin: 3px 0 4px;
+  font-size: 12.5px;
+}
+.workspace > .ai-panel .next-notes {
+  margin-top: 3px;
+  font-size: 10.5px;
+}
+.ai-panel > .feed {
+  padding: 8px 12px 9px;
+  gap: 8px;
+}
+.ai-panel > .composer {
+  padding: 6px 10px 8px;
+}
+.composer .input-wrap {
+  padding: 4px 5px 4px 14px;
+}
+.composer .input-wrap textarea {
+  min-height: 46px;
+  max-height: 126px;
+  padding: 8px 2px;
+  font-size: 14px;
+}
+.send {
+  width: 32px;
+  height: 32px;
+}
+.quick {
+  margin-bottom: 6px;
+}
+
+/* trim the top section ~2-3% per height tier so the lower row (library + chat) gets more height */
+.app > .topbar {
+  height: 45px;
+}
+@media (min-height: 881px) {
+  .waves {
+    grid-template-rows: 64px 64px;
+  }
+  .scroll-wave {
+    height: 64px;
+  }
+  .deck-wave .overview-wave {
+    height: 82px;
+  }
+  .deck {
+    padding: 9px 11px;
+    gap: 7px;
+  }
+}
+@media (max-height: 880px) and (min-height: 781px) {
+  .waves {
+    grid-template-rows: 56px 56px;
+  }
+  .scroll-wave {
+    height: 56px;
+  }
+  .deck-wave .overview-wave {
+    height: 62px;
+  }
+  .deck {
+    padding: 7px 10px;
+    gap: 5px;
+  }
+}
+@media (max-height: 780px) and (min-height: 681px) {
+  .app > .topbar {
+    height: 39px;
+  }
+  .waves {
+    grid-template-rows: 42px 42px;
+  }
+  .scroll-wave {
+    height: 42px;
+  }
+  .deck-wave .overview-wave {
+    height: 48px;
+  }
+}
+@media (max-height: 680px) {
+  .app > .topbar {
+    height: 39px;
+  }
+  .waves {
+    grid-template-rows: 35px 35px;
+  }
+  .scroll-wave {
+    height: 35px;
+  }
+  .deck-wave .overview-wave {
+    height: 39px;
+  }
+}
+
+/* short docked panel: keep feed scrolling + composer, compact the cards above them */
+@container aipanel (max-height: 360px) {
+  .ai-head {
+    gap: 4px;
+    padding: 6px 9px 7px;
+  }
+  .ai-head-top .ai-avatar {
+    width: 22px;
+    height: 22px;
+  }
+  .ai-actions .hbtn {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+  .next-card {
+    margin: 3px 8px 0;
+    padding: 5px 8px;
+  }
+  .next-card .next-track {
+    margin: 2px 0;
+    font-size: 12px;
+  }
+  .ai-panel > .feed {
+    padding: 6px 10px 7px;
+  }
+  .ai-panel > .composer {
+    padding: 5px 8px 6px;
+  }
+  .composer .input-wrap textarea {
+    min-height: 36px;
+    max-height: 90px;
+    padding: 5px 2px;
+    font-size: 13px;
+  }
+  .composer .quick {
+    margin-bottom: 4px;
+  }
+}
