@@ -84,12 +84,9 @@ struct JobGuard(windows::Win32::Foundation::HANDLE);
 /// waits for a stop signal (or Waddle exiting) and restores the adapter to
 /// Windows by itself — so Turn off and Waddle exit need no further UAC prompt.
 struct Broker {
-    script: PathBuf,
-    launcher: PathBuf,
     ready: PathBuf,
     stop: PathBuf,
     done: PathBuf,
-    launch_error: PathBuf,
 }
 
 #[cfg(windows)]
@@ -349,6 +346,28 @@ fn ps_single_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Base64 of UTF-16LE script text for `powershell.exe -EncodedCommand`.
+fn encode_powershell(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    base64_encode(&bytes)
+}
+
 fn win_arg(s: &str) -> String {
     if s.is_empty() {
         "\"\"".into()
@@ -360,26 +379,21 @@ fn win_arg(s: &str) -> String {
 }
 
 /// Run `bluecaster-driver.exe` with administrator rights (one Windows UAC
-/// prompt). Only used by the explicit adapter buttons, never by the
-/// on/off toggle. The driver writes its JSON report to a temp file (`--out`).
+/// prompt). Only used by the fallback adapter button, never by the on/off
+/// toggle. The driver writes its JSON report to a temp file (`--out`); no
+/// script file is written (the PowerShell command is passed directly).
 #[cfg(windows)]
 fn run_driver_elevated(driver: &Path, args: &[&str]) -> Result<Value, String> {
     let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let dir = std::env::temp_dir();
     let out_path = dir.join(format!("waddle-bc-driver-{stamp}.json"));
-    let script_path = dir.join(format!("waddle-bc-driver-{stamp}.ps1"));
     let mut full: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     full.push("--out".into());
     full.push(out_path.to_string_lossy().into_owned());
     let arg_line = full.iter().map(|a| win_arg(a)).collect::<Vec<_>>().join(" ");
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\ntry {{\n  $p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden\n  exit $p.ExitCode\n}} catch {{ Write-Error $_.Exception.Message; exit 1 }}\n",
-        ps_single_quote(&driver.to_string_lossy()),
-        ps_single_quote(&arg_line)
-    );
-    std::fs::write(&script_path, script).map_err(|e| format!("Couldn't prepare the BlueCaster driver prompt: {e}"))?;
+    let command = runas_driver_command(driver, &arg_line);
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&script_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &command]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't ask Windows for permission: {e}"))?;
     let started = Instant::now();
@@ -406,7 +420,6 @@ fn run_driver_elevated(driver: &Path, args: &[&str]) -> Result<Value, String> {
         s
     };
     let result = std::fs::read_to_string(&out_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let _ = std::fs::remove_file(&script_path);
     let _ = std::fs::remove_file(&out_path);
     match status {
         None => Err("Timed out waiting for Windows permission to change the Bluetooth adapter".into()),
@@ -418,7 +431,10 @@ fn run_driver_elevated(driver: &Path, args: &[&str]) -> Result<Value, String> {
             }
             None => {
                 let tail = stderr.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-                if st.code() == Some(1) && tail.is_empty() {
+                let low = stderr.to_ascii_lowercase();
+                if low.contains("canceled") || low.contains("cancelled") {
+                    Err("Windows permission was cancelled".into())
+                } else if st.code() == Some(1) && tail.is_empty() {
                     Err("Windows permission was cancelled".into())
                 } else if tail.is_empty() {
                     Err(format!("BlueCaster driver exited with {}", st))
@@ -428,6 +444,27 @@ fn run_driver_elevated(driver: &Path, args: &[&str]) -> Result<Value, String> {
             }
         },
     }
+}
+
+/// PowerShell commands used to launch elevated children. Kept pure so the
+/// encoded-command assembly can be unit-tested.
+fn encoded_powershell_args(script: &str) -> String {
+    format!("-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {}", encode_powershell(script))
+}
+
+fn runas_driver_command(driver: &Path, arg_line: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; try {{ $p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}",
+        ps_single_quote(&driver.to_string_lossy()),
+        ps_single_quote(arg_line)
+    )
+}
+
+fn runas_encoded_command(script: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; try {{ Start-Process -FilePath 'powershell.exe' -ArgumentList '{}' -Verb RunAs -WindowStyle Hidden | Out-Null; exit 0 }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}",
+        ps_single_quote(&encoded_powershell_args(script))
+    )
 }
 
 /// BlueCaster stores an adapter assign report in `adapters/driver/` (the
@@ -450,15 +487,8 @@ fn read_text_file(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default().trim_start_matches('\u{feff}').to_string()
 }
 
-fn write_ps1(path: &Path, content: &str) -> Result<(), String> {
-    // Windows PowerShell 5.1 reads BOM-less scripts as ANSI; add a UTF-8 BOM.
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(content.as_bytes());
-    std::fs::write(path, bytes).map_err(|e| format!("Couldn't write BlueCaster helper script: {e}"))
-}
-
 fn cleanup_broker(b: &Broker) {
-    for p in [&b.script, &b.launcher, &b.ready, &b.stop, &b.done, &b.launch_error] {
+    for p in [&b.ready, &b.stop, &b.done] {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -479,12 +509,9 @@ fn spawn_broker() -> Result<Broker, String> {
     let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let dir = std::env::temp_dir();
     let broker = Broker {
-        script: dir.join(format!("waddle-bc-broker-{stamp}.ps1")),
-        launcher: dir.join(format!("waddle-bc-broker-{stamp}-launch.ps1")),
         ready: dir.join(format!("waddle-bc-broker-{stamp}.ready")),
         stop: dir.join(format!("waddle-bc-broker-{stamp}.stop")),
         done: dir.join(format!("waddle-bc-broker-{stamp}.done")),
-        launch_error: dir.join(format!("waddle-bc-broker-{stamp}.launch-error")),
     };
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -540,6 +567,7 @@ try {{
   $restore = Invoke-Driver @('restore', '--records', $recordsDir)
   if (-not $restore) {{ $restore = 'BlueCaster restore produced no output' }}
   Write-TextFile $doneFile $restore
+  Remove-Item -LiteralPath $stopFile,$readyFile -ErrorAction SilentlyContinue
   exit 0
 }} catch {{
   Write-TextFile $doneFile ('BlueCaster helper error: ' + $_.Exception.Message)
@@ -555,24 +583,20 @@ try {{
         done = ps_single_quote(&broker.done.to_string_lossy()),
         parent = std::process::id(),
     );
-    write_ps1(&broker.script, &script)?;
-    let launcher = format!(
-        "$ErrorActionPreference = 'Stop'\n$argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"'\ntry {{\n  Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden | Out-Null\n  exit 0\n}} catch {{\n  [System.IO.File]::WriteAllText('{}', $_.Exception.Message, (New-Object System.Text.UTF8Encoding($false)))\n  exit 1\n}}\n",
-        ps_single_quote(&broker.script.to_string_lossy()),
-        ps_single_quote(&broker.launch_error.to_string_lossy()),
-    );
-    write_ps1(&broker.launcher, &launcher)?;
+    // Pass the elevated helper script as -EncodedCommand directly: no script
+    // file exists in a user-writable folder that could be swapped before UAC.
+    let launch_cmd = runas_encoded_command(&script);
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(&broker.launcher)
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &launch_cmd])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn().map_err(|e| {
         cleanup_broker(&broker);
         format!("Couldn't ask Windows for permission to use BlueCaster: {e}")
     })?;
+    let mut stderr_pipe = child.stderr.take();
     let started = Instant::now();
     let mut launcher_exit: Option<std::process::ExitStatus> = None;
     loop {
@@ -591,7 +615,14 @@ try {{
         }
         if let Some(st) = launcher_exit {
             if !st.success() {
-                let msg = read_text_file(&broker.launch_error);
+                let msg = {
+                    let mut buf = Vec::new();
+                    if let Some(mut e) = stderr_pipe.take() {
+                        use std::io::Read;
+                        let _ = e.read_to_end(&mut buf);
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                };
                 cleanup_broker(&broker);
                 return Err(if msg.trim().is_empty() {
                     "Windows permission was cancelled".into()
@@ -659,10 +690,23 @@ fn signal_broker(broker: Option<Broker>, wait: Duration) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn ensure_broker(core: &Core) -> Result<(), String> {
-    if core.bluecaster.inner.lock().broker.is_some() {
+fn wait_adapter_ready(core: &Core, attempts: usize) -> bool {
+    for i in 0..attempts {
         core.bluecaster.invalidate();
         if core.bluecaster.adapter_ready() {
+            return true;
+        }
+        if i + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ensure_broker(core: &Core) -> Result<(), String> {
+    if core.bluecaster.inner.lock().broker.is_some() {
+        if wait_adapter_ready(core, 5) {
             return Ok(());
         }
         let stale = core.bluecaster.inner.lock().broker.take();
@@ -670,8 +714,7 @@ fn ensure_broker(core: &Core) -> Result<(), String> {
     }
     let broker = spawn_broker()?;
     core.bluecaster.inner.lock().broker = Some(broker);
-    core.bluecaster.invalidate();
-    if core.bluecaster.adapter_ready() {
+    if wait_adapter_ready(core, 5) {
         Ok(())
     } else {
         let b = core.bluecaster.inner.lock().broker.take();
@@ -680,11 +723,21 @@ fn ensure_broker(core: &Core) -> Result<(), String> {
     }
 }
 
-fn abort_broker(core: &Core) {
+/// Give the adapter back after a failed start, reporting any hand-back error.
+fn abort_broker(core: &Core) -> Option<String> {
     let b = core.bluecaster.inner.lock().broker.take();
-    if b.is_some() {
-        let _ = signal_broker(b, Duration::from_secs(15));
-        core.bluecaster.invalidate();
+    if b.is_none() {
+        return None;
+    }
+    let res = signal_broker(b, Duration::from_secs(15));
+    core.bluecaster.invalidate();
+    res.err().map(|e| format!("couldn't return Bluetooth to Windows: {e}"))
+}
+
+fn with_handback(msg: String, handback: Option<String>) -> String {
+    match handback {
+        Some(h) => format!("{msg} ({h})"),
+        None => msg,
     }
 }
 
@@ -825,11 +878,12 @@ impl Bluecaster {
 
 // ---------------------------------------------------------------- operations
 
-/// Exit cleanup: restore the Bluetooth adapter to Windows FIRST (the elevated
-/// helper does this automatically, no UAC prompt), stop BlueCaster's CLI child
-/// and persist Waddle's original output device/mode before exiting. Uses a
-/// bounded try_lock so an in-flight UAC dialog can't stall Waddle's exit; the
-/// helper also notices Waddle's PID disappearing and restores by itself.
+/// Exit cleanup: stop BlueCaster's CLI child so it releases the adapter, then
+/// the elevated helper restores the adapter to Windows automatically (no UAC
+/// prompt), and Waddle's original output device/mode is persisted before
+/// exiting. Uses a bounded try_lock so an in-flight UAC dialog can't stall
+/// Waddle's exit; the helper also notices Waddle's PID disappearing and
+/// restores the adapter by itself.
 pub fn shutdown_for_exit(core: &Core) {
     let guard = core.bluecaster.op.try_lock();
     let (had_activity, snapshot) = {
@@ -839,16 +893,34 @@ pub fn shutdown_for_exit(core: &Core) {
         let snap = inner.prev_audio.take();
         (had, snap)
     };
-    if !had_activity || guard.is_none() {
+    if !had_activity {
+        return;
+    }
+    let persist_snapshot = |snap: &AudioSnapshot| {
+        let mut audio = core.settings.lock().audio.clone();
+        audio.device = snap.device.clone();
+        audio.output_mode = snap.output_mode.clone();
+        core.settings.lock().audio = audio;
+        let _ = core.save_settings();
+    };
+    if guard.is_none() {
+        // A UAC adapter op is in flight: don't stall exit. Keep the snapshot and
+        // persist Waddle's settings best-effort; the helper's parent-PID watch
+        // restores the adapter as soon as Waddle exits (the in-flight op may too).
+        if let Some(snap) = snapshot {
+            {
+                let mut inner = core.bluecaster.inner.lock();
+                if inner.prev_audio.is_none() {
+                    inner.prev_audio = Some(snap.clone());
+                }
+            }
+            persist_snapshot(&snap);
+        }
         return;
     }
     let _ = restore_adapter_to_windows(core);
     if let Some(snap) = snapshot {
-        let mut audio = core.settings.lock().audio.clone();
-        audio.device = snap.device;
-        audio.output_mode = snap.output_mode;
-        core.settings.lock().audio = audio;
-        let _ = core.save_settings();
+        persist_snapshot(&snap);
     }
 }
 
@@ -1004,15 +1076,15 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
         }
         new_audio.output_mode = Some("auto".into()); // shared Windows mixer (capturable)
         if let Err(e) = apply_audio(core, new_audio.clone()) {
-            abort_broker(core);
-            return Err(format!("Couldn't switch Waddle to shared output for BlueCaster: {e}"));
+            let handback = abort_broker(core);
+            return Err(with_handback(format!("Couldn't switch Waddle to shared output for BlueCaster: {e}"), handback));
         }
         let prefs = crate::settings::BluecasterSettings { device_address: Some(address.clone()), device_name: (!name.is_empty()).then(|| name.clone()), codec: codec.clone() };
         core.settings.lock().bluecaster = prefs;
         if let Err(e) = core.save_settings() {
             let _ = apply_audio(core, old_audio.clone());
-            abort_broker(core);
-            return Err(format!("Couldn't save Waddle settings: {e}"));
+            let handback = abort_broker(core);
+            return Err(with_handback(format!("Couldn't save Waddle settings: {e}"), handback));
         }
 
         // 4) Start `bluecaster-core.exe --cli` capturing only Waddle.
@@ -1025,8 +1097,8 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
             Err(e) => {
                 let _ = apply_audio(core, old_audio);
                 let _ = core.save_settings();
-                abort_broker(core);
-                return Err(format!("Couldn't start BlueCaster: {e}"));
+                let handback = abort_broker(core);
+                return Err(with_handback(format!("Couldn't start BlueCaster: {e}"), handback));
             }
         };
         let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -1037,6 +1109,9 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
             spawn_reader(errr, log.clone());
         }
         let job = assign_job(&child);
+        if job.is_none() {
+            core.log("system", "BlueCaster: crash-guard Job Object unavailable; exit handler still stops BlueCaster");
+        }
 
         // Give the CLI a moment to fail fast (bad device, adapter missing, etc.).
         let started = Instant::now();
@@ -1057,8 +1132,8 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
             let detail = summarize_log(&log.lock());
             let _ = apply_audio(core, old_audio);
             let _ = core.save_settings();
-            abort_broker(core);
-            let msg = if detail.is_empty() { format!("BlueCaster stopped immediately ({st})") } else { format!("BlueCaster couldn't start: {detail}") };
+            let handback = abort_broker(core);
+            let msg = with_handback(if detail.is_empty() { format!("BlueCaster stopped immediately ({st})") } else { format!("BlueCaster couldn't start: {detail}") }, handback);
             core.bluecaster.inner.lock().last_message = Some(msg.clone());
             return Err(msg);
         }
@@ -1096,10 +1171,12 @@ fn restore_waddle_audio(core: &Core, snap: AudioSnapshot, wait_for_endpoint: boo
         _ => None,
     };
     restored.output_mode = snap.output_mode;
+    let mut apply_ok = true;
     if let Err(e) = apply_audio(core, restored) {
         warnings.push(format!("Waddle output settings weren't restored: {e}"));
+        apply_ok = false;
     }
-    (warnings, device_restored)
+    (warnings, device_restored && apply_ok)
 }
 
 /// One-click disable: stop BlueCaster streaming, then the elevated helper
@@ -1218,6 +1295,28 @@ mod tests {
         assert_eq!(ps_single_quote("C:\\A'B.ps1"), "C:\\A''B.ps1");
         assert_eq!(win_arg("plain"), "plain");
         assert_eq!(win_arg("two words"), "\"two words\"");
+    }
+
+    #[test]
+    fn base64_and_powershell_encoding_are_correct() {
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        // UTF-16LE "hi" for powershell -EncodedCommand
+        assert_eq!(encode_powershell("hi"), "aABpAA==");
+    }
+
+    #[test]
+    fn elevated_launch_commands_use_encoded_command_and_runas() {
+        let args = encoded_powershell_args("hi");
+        assert!(args.contains("-EncodedCommand aABpAA=="), "encoded args: {args}");
+        let launch = runas_encoded_command("hi");
+        assert!(launch.contains("-Verb RunAs"), "elevated helper launch: {launch}");
+        assert!(launch.contains("aABpAA=="), "helper launch carries the encoded script: {launch}");
+        let drv = runas_driver_command(Path::new("C:\\BlueCaster\\bluecaster-driver.exe"), "restore --records C:\\r");
+        assert!(drv.contains("-Verb RunAs"));
+        assert!(drv.contains("bluecaster-driver.exe"));
+        assert!(!drv.split_whitespace().any(|w| w == "-File"), "no temp script file: {drv}");
     }
 
     #[test]

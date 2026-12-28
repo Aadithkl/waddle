@@ -1,6 +1,6 @@
 [package]
 name = "djpenguin"
-version = "1.1.5"
+version = "1.1.6"
 description = "AI DJ — your AI mixes the set"
 edition = "2021"
 license = "AGPL-3.0-only"

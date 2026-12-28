@@ -6,7 +6,7 @@ Your AI DJ copilot. Describe the set you want ("liquid DnB, start mellow, build 
 
 [Download Waddle for Mac](https://github.com/hackyguru/waddle/releases/latest/download/Waddle-apple-silicon.dmg) (Apple silicon, macOS 13.3 or newer), open it and drag Waddle to Applications. To use the AI DJ, install Claude Code or OpenCode, or configure an OpenAI / OpenAI-compatible endpoint (see **AI providers** below).
 
-### Windows version (this fork, v1.1.5)
+### Windows version (this fork, v1.1.6)
 
 What v1.1 adds on Windows (all changes are `cfg`-guarded so the macOS paths stay as they were):
 
@@ -22,7 +22,7 @@ Build the Windows installer from source:
 
 ```powershell
 pnpm install
-pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.5_x64-setup.exe
+pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.6_x64-setup.exe
 ```
 
 Prerequisites for the full feature set on Windows: the WebView2 runtime (built into Windows 11), [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`) for video export and streaming, [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip install yt-dlp`) for YouTube, one AI (OpenCode, Claude Code, or an OpenAI / OpenAI-compatible key) for the AI DJ, and a free `JAMENDO_CLIENT_ID` for Jamendo (devportal.jamendo.com).
@@ -86,7 +86,7 @@ Prerequisites: Rust (stable), Node 20+ and pnpm. To use the AI DJ, install one o
 pnpm install
 pnpm tauri dev      # development
 pnpm tauri build    # .app / .dmg in src-tauri/target/release/bundle (macOS)
-                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.1.5_x64-setup.exe
+                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.1.6_x64-setup.exe
 ```
 
 1. Click **+ Add music folder**. Each track is analyzed locally for BPM, beat grid, downbeats, key (Camelot), energy and phrase sections.
