@@ -137,6 +137,22 @@ impl Default for AiSettings {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct BluecasterSettings {
+    /// Bluetooth address of the selected headphones (`AA:BB:CC:DD:EE:FF`).
+    pub device_address: Option<String>,
+    pub device_name: Option<String>,
+    /// BlueCaster `-c` codec: "auto" (best supported) or ldac/aptxhd/...
+    pub codec: String,
+}
+
+impl Default for BluecasterSettings {
+    fn default() -> Self {
+        BluecasterSettings { device_address: None, device_name: None, codec: "auto".into() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Settings {
@@ -145,6 +161,9 @@ pub struct Settings {
     pub controller: ControllerSettings,
     pub library: LibrarySettings,
     pub ai: AiSettings,
+    /// Windows hi-fi Bluetooth (BlueCaster) preferences. Kept out of `audio`
+    /// so changing it never reopens Waddle's audio output.
+    pub bluecaster: BluecasterSettings,
 }
 
 pub fn path(data_dir: &Path) -> PathBuf {

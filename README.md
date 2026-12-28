@@ -53,6 +53,13 @@ The chosen path is logged (`Audio output: <device> · exclusive|shared · <rate>
 
 **Bluetooth codecs:** Windows negotiates SBC/AAC with a Bluetooth headset (classic aptX on some adapter/driver combinations); aptX HD, aptX Adaptive and LDAC are not part of the Windows inbox Bluetooth stack, so no application can select them. To use them with capable headphones, install a third-party A2DP driver (e.g. Alternative A2DP Driver) or use a USB Bluetooth transmitter dongle (e.g. FiiO BT11, Creative BT-W5/W6) — Waddle then simply plays to the resulting audio endpoint.
 
+**Bluetooth hi-fi — BlueCaster (`src-tauri/src/bluecaster.rs`, Windows):** Waddle can drive [BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster) from **Preferences → Audio → Bluetooth hi-fi (BlueCaster)**. Install BlueCaster 3.x and pair your headphones in it once, then pick the headphones (and `Auto` or a codec) in Waddle and click **Turn on BlueCaster**:
+
+- Waddle switches to shared output on its normal output device and starts a small elevated BlueCaster helper (**one Windows UAC prompt when you click Turn on**). The helper hands the USB Bluetooth adapter to BlueCaster if Windows still has it (and writes the driver record), then stays ready to give the adapter back. Waddle then starts `bluecaster-core.exe --cli -d <address> -c <codec> --fallback -m app --app djpenguin.exe`: Waddle keeps playing on its output while BlueCaster captures only Waddle and streams it to Bluetooth with the best codec the headphones support (LDAC, aptX HD, aptX Adaptive, AAC, SBC XQ…).
+- **Turn off BlueCaster** stops the CLI process, the already-elevated helper immediately gives the adapter back to Windows (normal Windows Bluetooth works again, **no second UAC prompt**), and Waddle restores its previous output device/mode.
+- **Closing Waddle** while BlueCaster is running stops the CLI and the helper gives the adapter back to Windows before Waddle exits — **no extra prompt**. A kill-on-close Job Object also ends the CLI on a crash, and the helper notices Waddle's PID disappearing and restores the adapter by itself.
+- The adapter returns to Windows every time, so the next **Turn on** asks for the one UAC confirmation again. The explicit **Give Bluetooth back to Windows** button is only a fallback if the adapter was assigned outside Waddle or the helper stopped unexpectedly. Concurrent clicks are serialized, failures roll Waddle's audio back, an external BlueCaster core is asked to quit first, and if BlueCaster exits unexpectedly the UI shows the error plus the adapter buttons.
+
 ## AI providers
 
 On first setup the welcome tour asks you to pick one of these (or skip — **No AI**, manual DJing only). Afterwards, pick the AI under **Preferences → AI → AI provider**:

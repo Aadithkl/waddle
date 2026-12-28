@@ -15,6 +15,7 @@ pub mod winproc;
 mod copilot;
 mod core;
 pub mod audio_out;
+pub mod bluecaster;
 pub mod decode;
 pub mod engine;
 mod limiter;
@@ -662,6 +663,42 @@ fn stream_forget(core: CoreState, platform: stream::Platform) -> Result<(), Stri
     core.stream.forget(platform).map_err(err)
 }
 
+// ------------------------------------------------------------ BlueCaster (hi-fi Bluetooth)
+
+#[tauri::command]
+async fn bluecaster_status(core: CoreState<'_>) -> Result<bluecaster::BluecasterStatus, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.bluecaster.status()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn bluecaster_devices() -> Result<Vec<bluecaster::BluecasterDevice>, String> {
+    tauri::async_runtime::spawn_blocking(bluecaster::list_devices).await.map_err(err)
+}
+
+#[tauri::command]
+async fn bluecaster_start(core: CoreState<'_>, device_address: String, device_name: String, codec: String) -> Result<bluecaster::BluecasterUpdate, String> {
+    let inner = core.inner().clone();
+    let core_for_err = inner.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || bluecaster::start(&inner, &device_address, &device_name, &codec)).await.map_err(err)?;
+    if let Err(ref e) = res {
+        core_for_err.bluecaster.set_message(e.clone());
+    }
+    res
+}
+
+#[tauri::command]
+async fn bluecaster_stop(core: CoreState<'_>) -> Result<bluecaster::BluecasterUpdate, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || bluecaster::stop(&core)).await.map_err(err)?
+}
+
+#[tauri::command]
+async fn bluecaster_restore(core: CoreState<'_>) -> Result<bluecaster::BluecasterUpdate, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || bluecaster::restore_adapter(&core)).await.map_err(err)?
+}
+
 #[tauri::command]
 async fn record_video(core: CoreState<'_>, on: bool) -> Result<String, String> {
     let core = core.inner().clone();
@@ -1192,6 +1229,7 @@ pub fn run() {
                 audio_before_controller: Mutex::new(None),
                 auto_audio_device: Mutex::new(None),
                 auto_audio_declined: Mutex::new(None),
+                bluecaster: Default::default(),
             });
             // CoreMIDI delivers device add/remove notifications on the run loop of the thread
             // that created the process's first MIDI client. setup() runs on the main thread
@@ -1342,6 +1380,11 @@ pub fn run() {
             set_style_family,
             list_audio_devices,
             save_settings,
+            bluecaster_status,
+            bluecaster_devices,
+            bluecaster_start,
+            bluecaster_stop,
+            bluecaster_restore,
             reanalyze_all,
             play_next,
             undo_audio_switch,
@@ -1362,6 +1405,8 @@ pub fn run() {
         .run(|app, e| {
             if let tauri::RunEvent::Exit = e {
                 if let Some(core) = app.try_state::<Arc<Core>>() {
+                    // BlueCaster first: close its stream and save Waddle's original output settings.
+                    bluecaster::shutdown_for_exit(&core);
                     core.radio.quit();
                 }
             }

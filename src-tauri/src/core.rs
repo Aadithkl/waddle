@@ -411,6 +411,8 @@ pub struct Core {
     pub radio: Arc<crate::radio::Radio>,
     /// Going live on Twitch, YouTube, Icecast… (optional, set up on request).
     pub stream: Arc<crate::stream::Stream>,
+    /// Hi-fi Bluetooth streaming through BlueCaster (Windows, optional).
+    pub bluecaster: crate::bluecaster::Bluecaster,
 }
 
 #[derive(Serialize, Clone)]
