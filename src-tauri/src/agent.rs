@@ -608,6 +608,44 @@ fn run_claude(core: Arc<Core>, prompt: String, label: &'static str) {
     });
 }
 
+/// The provider/model sections of the user's global OpenCode config, without plugins,
+/// instructions, rules or extra MCP servers. Headless DJ runs use an isolated config dir
+/// so global memory (Honcho) and personal plugins never inject old session context, while
+/// the stored OpenCode Go API key/provider setup still works.
+fn isolated_config_from(global: Option<&Value>) -> Value {
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("$schema".into(), serde_json::json!("https://opencode.ai/config.json"));
+    if let Some(g) = global {
+        for key in ["provider", "providers", "model"] {
+            if let Some(v) = g.get(key) {
+                cfg.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Value::Object(cfg)
+}
+
+fn write_opencode_isolated_config(core: &Core) -> std::io::Result<PathBuf> {
+    let root = core.data_dir.join("opencode-config");
+    let dir = root.join("opencode");
+    std::fs::create_dir_all(&dir)?;
+    let global_path = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .map(|p| p.join("opencode").join("opencode.json"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".config").join("opencode").join("opencode.json"))
+                .filter(|p| p.exists())
+        });
+    let global = global_path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let tmp = dir.join("opencode.json.tmp");
+    std::fs::write(&tmp, isolated_config_from(global.as_ref()).to_string())?;
+    std::fs::rename(&tmp, dir.join("opencode.json"))?;
+    Ok(root)
+}
+
 /// The generated project config for an OpenCode run: the waddle MCP server, the DJ system
 /// prompt as instructions, and a permission deny block matching the Claude path's
 /// --allowedTools/--disallowedTools parity. V2 rules are ordered, last match wins, and
@@ -758,9 +796,20 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
         core.log("error", format!("Couldn't write the OpenCode run config: {e}"));
         return;
     }
+    // Isolated global config for the headless run: keep the user's provider/model setup
+    // (and stored OpenCode Go key via the shared auth store), but drop personal plugins,
+    // rules and MCP servers so Honcho memory cannot leak into DJ sessions.
+    let iso_root = match write_opencode_isolated_config(&core) {
+        Ok(p) => p,
+        Err(e) => {
+            core.dj.lock().agent_running = false;
+            core.log("error", format!("Couldn't prepare the isolated OpenCode config: {e}"));
+            return;
+        }
+    };
 
     let mut cmd = Command::new(&info.path);
-    cmd.args(["run", "--format", "json", "--auto", "--archived", "--title", "Waddle AI DJ"]);
+    cmd.args(["--standalone", "run", "--format", "json", "--auto", "--archived", "--title", "Waddle AI DJ"]);
     let model_setting = core.settings.lock().ai.opencode_model.clone();
     if let Some(m) = model_setting.filter(|m| !m.trim().is_empty()) {
         if m.contains('/') {
@@ -771,6 +820,7 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
     }
     cmd.arg(&prompt)
         .env("PATH", &info.env_path)
+        .env("XDG_CONFIG_HOME", &iso_root)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1109,6 +1159,17 @@ mod tests {
 
     fn ev(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn isolated_config_keeps_providers_but_drops_plugins_and_rules() {
+        let global = ev(r#"{"$schema":"x","provider":{"p":{}},"providers":{"opencode-go":{"settings":{"transport":"http"}}},"model":"m","plugin":["honcho"],"mcp":{"aside":{}},"instructions":["rules/*.md"],"skills":{"paths":["x"]}}"#);
+        let c = isolated_config_from(Some(&global));
+        assert_eq!(c["providers"]["opencode-go"]["settings"]["transport"], "http");
+        assert!(c.get("provider").is_some() && c.get("model").is_some());
+        assert!(c.get("plugin").is_none() && c.get("mcp").is_none() && c.get("instructions").is_none() && c.get("skills").is_none());
+        let empty = isolated_config_from(None);
+        assert_eq!(empty["$schema"], "https://opencode.ai/config.json");
     }
 
     #[test]

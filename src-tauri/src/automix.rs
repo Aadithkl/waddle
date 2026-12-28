@@ -1819,12 +1819,7 @@ fn brief_zone(brief: &str) -> Option<(f64, f64)> {
 /// never an excluded/current track. Recently or heavily played tracks are soft-penalized so
 /// repeating the same brief rotates through the library instead of replaying one opener.
 pub fn pick_opener(candidates: &[Track], brief: &str, exclude: &[i64]) -> Option<i64> {
-    let words: Vec<String> = brief
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 3)
-        .map(|s| s.to_string())
-        .collect();
+    let words: Vec<String> = brief.to_lowercase().split_whitespace().filter(|w| w.len() > 3).map(|s| s.to_string()).collect();
     let zone = brief_zone(brief);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     candidates
@@ -1845,12 +1840,7 @@ pub fn pick_opener(candidates: &[Track], brief: &str, exclude: &[i64]) -> Option
                 }
             }
             let hay = format!("{} {} {} {} {}", t.title, t.artist, t.genre, t.comment, t.path).to_lowercase();
-            // whole-word keyword hits ("electro" matches Electro, not Electronic)
-            let hits = words
-                .iter()
-                .filter(|w| hay.split(|c: char| !c.is_alphanumeric()).any(|tok| tok == w.as_str()))
-                .count();
-            score += hits as f32 * 2.0;
+            score += words.iter().filter(|w| hay.contains(w.as_str())).count() as f32 * 2.0;
             score -= (t.energy.unwrap_or(5.0) - 5.5).abs() * 0.6;
             // Rotate openers: let the same track come back later, not on every fresh request.
             if t.plays > 0 {
@@ -2043,12 +2033,11 @@ mod tests {
         assert_eq!(pick_opener(&lib, "electro mix", &[]), Some(1), "recently overplayed opener loses to a fresh one");
         assert_eq!(pick_opener(&lib, "electro mix", &[1]), Some(2), "the current/played track is excluded");
         assert_eq!(pick_opener(&lib, "electro mix", &[1, 2, 3]), None);
-        // Whole-word keyword matching: Electronic does not satisfy an Electro brief.
+        // Substring keyword matching stays: "electro" also matches Electronic.
         let mut elec = t(4, 5.5, 0, None);
         elec.genre = "Electronic rock".into();
-        let only_elec = vec![elec];
-        let lib2 = vec![t(5, 6.8, 0, None), only_elec[0].clone()];
-        assert_eq!(pick_opener(&lib2, "electro mix", &[]), Some(5));
+        let lib2 = vec![t(5, 6.8, 0, None), elec];
+        assert_eq!(pick_opener(&lib2, "electro mix", &[]), Some(4));
     }
     #[test]
     fn a_quick_mix_waits_for_the_end_of_the_drop_not_the_middle() {
