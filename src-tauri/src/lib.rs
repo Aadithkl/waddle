@@ -949,17 +949,6 @@ async fn bluecaster_restore(core: CoreState<'_>) -> Result<bluecaster::Bluecaste
     tauri::async_runtime::spawn_blocking(move || bluecaster::restore_adapter(&core)).await.map_err(err)?
 }
 
-#[tauri::command]
-async fn bluecaster_prepare(core: CoreState<'_>) -> Result<bluecaster::BluecasterUpdate, String> {
-    let inner = core.inner().clone();
-    let core_for_err = inner.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || bluecaster::prepare_adapter(&inner)).await.map_err(err)?;
-    if let Err(ref e) = res {
-        core_for_err.bluecaster.set_message(e.clone());
-    }
-    res
-}
-
 // ------------------------------------------------------------ preferences
 
 #[tauri::command]
@@ -1382,7 +1371,6 @@ pub fn run() {
             bluecaster_start,
             bluecaster_stop,
             bluecaster_restore,
-            bluecaster_prepare,
             reanalyze_all,
             play_next,
             undo_audio_switch,

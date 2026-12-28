@@ -79,6 +79,19 @@ struct Running {
 #[cfg(windows)]
 struct JobGuard(windows::Win32::Foundation::HANDLE);
 
+/// One elevated BlueCaster helper started when Turn on is clicked (one UAC
+/// prompt). It assigns the adapter if needed, writes the driver record, then
+/// waits for a stop signal (or Waddle exiting) and restores the adapter to
+/// Windows by itself — so Turn off and Waddle exit need no further UAC prompt.
+struct Broker {
+    script: PathBuf,
+    launcher: PathBuf,
+    ready: PathBuf,
+    stop: PathBuf,
+    done: PathBuf,
+    launch_error: PathBuf,
+}
+
 #[cfg(windows)]
 unsafe impl Send for JobGuard {}
 
@@ -96,6 +109,7 @@ struct Inner {
     child: Option<Child>,
     #[cfg(windows)]
     job: Option<JobGuard>,
+    broker: Option<Broker>,
     running: Option<Running>,
     prev_audio: Option<AudioSnapshot>,
     last_message: Option<String>,
@@ -427,52 +441,278 @@ pub fn driver_record_filename(instance: &str) -> String {
     s
 }
 
-fn save_driver_record(instance: &str, res: &Value) {
-    let Some(root) = roaming_bluecaster_dir() else { return };
-    let dir = root.join("adapters").join("driver");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(text) = serde_json::to_string_pretty(res) {
-        let _ = std::fs::write(dir.join(driver_record_filename(instance)), text);
-    }
-}
-
 fn find_adapter_instance(driver: &Path) -> Result<String, String> {
     let v = run_driver(driver, &["list", "--all"])?;
     parse_instance_from_json(&v).ok_or_else(|| "No supported USB Bluetooth adapter found. Plug in a USB Bluetooth adapter and run BlueCaster setup once.".into())
 }
 
-/// Explicit "Send adapter to BlueCaster" action (one UAC prompt).
-fn assign_adapter_to_bluecaster(core: &Core) -> Result<(), String> {
-    #[cfg(windows)]
-    {
+fn read_text_file(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default().trim_start_matches('\u{feff}').to_string()
+}
+
+fn write_ps1(path: &Path, content: &str) -> Result<(), String> {
+    // Windows PowerShell 5.1 reads BOM-less scripts as ANSI; add a UTF-8 BOM.
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(content.as_bytes());
+    std::fs::write(path, bytes).map_err(|e| format!("Couldn't write BlueCaster helper script: {e}"))
+}
+
+fn cleanup_broker(b: &Broker) {
+    for p in [&b.script, &b.launcher, &b.ready, &b.stop, &b.done, &b.launch_error] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Start the elevated BlueCaster helper (one UAC prompt on Turn on): it
+/// assigns the adapter if needed, writes the driver record, then waits for a
+/// stop signal (or Waddle exiting) and restores the adapter by itself.
+#[cfg(windows)]
+fn spawn_broker() -> Result<Broker, String> {
+    let driver = driver_exe_path().ok_or("BlueCaster isn't installed (run the BlueCaster setup once).")?;
+    let root = roaming_bluecaster_dir().ok_or("BlueCaster's settings folder wasn't found")?;
+    let instance = match known_adapter_instance(&root) {
+        Some(i) => i,
+        None => find_adapter_instance(&driver)?,
+    };
+    let records = root.join("adapters").join("driver");
+    let record_file = records.join(driver_record_filename(&instance));
+    let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let dir = std::env::temp_dir();
+    let broker = Broker {
+        script: dir.join(format!("waddle-bc-broker-{stamp}.ps1")),
+        launcher: dir.join(format!("waddle-bc-broker-{stamp}-launch.ps1")),
+        ready: dir.join(format!("waddle-bc-broker-{stamp}.ready")),
+        stop: dir.join(format!("waddle-bc-broker-{stamp}.stop")),
+        done: dir.join(format!("waddle-bc-broker-{stamp}.done")),
+        launch_error: dir.join(format!("waddle-bc-broker-{stamp}.launch-error")),
+    };
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$driver = '{driver}'
+$instance = '{instance}'
+$recordsDir = '{records}'
+$recordFile = '{record}'
+$stopFile = '{stop}'
+$readyFile = '{ready}'
+$doneFile = '{done}'
+$parentPid = {parent}
+function Write-TextFile([string]$path, [string]$text) {{
+  [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}}
+function Quote-Arg([string]$a) {{
+  if ($a -match '[\s"]') {{ return '"' + ($a -replace '"','\"') + '"' }}
+  return $a
+}}
+function Invoke-Driver([string[]]$driverArgs) {{
+  $out = Join-Path $env:TEMP ("waddle-bc-helper-" + [guid]::NewGuid().ToString('N') + ".json")
+  $all = @($driverArgs) + @('--out', $out)
+  $argLine = ($all | ForEach-Object {{ Quote-Arg $_ }}) -join ' '
+  $null = Start-Process -FilePath $driver -ArgumentList $argLine -Wait -PassThru -WindowStyle Hidden
+  $txt = ''
+  if (Test-Path -LiteralPath $out) {{
+    $txt = [System.IO.File]::ReadAllText($out)
+    Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue
+  }}
+  return $txt
+}}
+try {{
+  $oldEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $state = (& $driver state $instance 2>$null | Out-String)
+  $ErrorActionPreference = $oldEap
+  if ($state -notmatch '"kind"\s*:\s*"winusb"') {{
+    $assign = Invoke-Driver @('assign', $instance)
+    if ($assign -notmatch '"ok"\s*:\s*true') {{
+      $msg = ($assign -replace '\s+', ' ').Trim()
+      if (-not $msg) {{ $msg = 'BlueCaster driver assign failed' }}
+      Write-TextFile $doneFile ('BlueCaster assign failed: ' + $msg)
+      exit 1
+    }}
+    $recDir = Split-Path -Parent $recordFile
+    if (-not (Test-Path -LiteralPath $recDir)) {{ New-Item -ItemType Directory -Force -Path $recDir | Out-Null }}
+    Write-TextFile $recordFile $assign
+  }}
+  Write-TextFile $readyFile "$PID"
+  while (-not (Test-Path -LiteralPath $stopFile)) {{
+    if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 150
+  }}
+  $restore = Invoke-Driver @('restore', '--records', $recordsDir)
+  if (-not $restore) {{ $restore = 'BlueCaster restore produced no output' }}
+  Write-TextFile $doneFile $restore
+  exit 0
+}} catch {{
+  Write-TextFile $doneFile ('BlueCaster helper error: ' + $_.Exception.Message)
+  exit 1
+}}
+"#,
+        driver = ps_single_quote(&driver.to_string_lossy()),
+        instance = ps_single_quote(&instance),
+        records = ps_single_quote(&records.to_string_lossy()),
+        record = ps_single_quote(&record_file.to_string_lossy()),
+        stop = ps_single_quote(&broker.stop.to_string_lossy()),
+        ready = ps_single_quote(&broker.ready.to_string_lossy()),
+        done = ps_single_quote(&broker.done.to_string_lossy()),
+        parent = std::process::id(),
+    );
+    write_ps1(&broker.script, &script)?;
+    let launcher = format!(
+        "$ErrorActionPreference = 'Stop'\n$argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"'\ntry {{\n  Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden | Out-Null\n  exit 0\n}} catch {{\n  [System.IO.File]::WriteAllText('{}', $_.Exception.Message, (New-Object System.Text.UTF8Encoding($false)))\n  exit 1\n}}\n",
+        ps_single_quote(&broker.script.to_string_lossy()),
+        ps_single_quote(&broker.launch_error.to_string_lossy()),
+    );
+    write_ps1(&broker.launcher, &launcher)?;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(&broker.launcher)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| {
+        cleanup_broker(&broker);
+        format!("Couldn't ask Windows for permission to use BlueCaster: {e}")
+    })?;
+    let started = Instant::now();
+    let mut launcher_exit: Option<std::process::ExitStatus> = None;
+    loop {
+        if broker.ready.exists() {
+            return Ok(broker);
+        }
+        if broker.done.exists() {
+            let msg = read_text_file(&broker.done);
+            cleanup_broker(&broker);
+            return Err(if msg.trim().is_empty() { "BlueCaster's helper couldn't prepare the Bluetooth adapter".into() } else { msg.trim().to_string() });
+        }
+        if launcher_exit.is_none() {
+            if let Ok(Some(st)) = child.try_wait() {
+                launcher_exit = Some(st);
+            }
+        }
+        if let Some(st) = launcher_exit {
+            if !st.success() {
+                let msg = read_text_file(&broker.launch_error);
+                cleanup_broker(&broker);
+                return Err(if msg.trim().is_empty() {
+                    "Windows permission was cancelled".into()
+                } else {
+                    format!("Windows permission was cancelled: {}", msg.trim())
+                });
+            }
+        }
+        if started.elapsed() > Duration::from_secs(95) {
+            let _ = child.kill();
+            cleanup_broker(&broker);
+            return Err("Timed out waiting for Windows permission to hand over the Bluetooth adapter".into());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Signal the elevated helper to restore the adapter and wait for its report.
+fn signal_broker(broker: Option<Broker>, wait: Duration) -> Result<(), String> {
+    let Some(b) = broker else { return Ok(()) };
+    let _ = std::fs::write(&b.stop, "stop");
+    let started = Instant::now();
+    let mut finished = false;
+    while started.elapsed() < wait {
+        if b.done.exists() {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = if finished {
+        let text = read_text_file(&b.done);
+        match serde_json::from_str::<Value>(&text) {
+            Ok(v) => {
+                let top_ok = v.get("ok").and_then(|b| b.as_bool()) == Some(true);
+                let nested_ok = v
+                    .get("adapters")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| arr.iter().all(|x| x.get("ok").and_then(|o| o.as_bool()) == Some(true)))
+                    .unwrap_or(true);
+                if top_ok && nested_ok {
+                    Ok(())
+                } else {
+                    let msg = v
+                        .pointer("/error/message")
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            v.get("adapters")
+                                .and_then(|a| a.as_array())
+                                .and_then(|arr| arr.iter().find_map(|x| x.pointer("/error/message").and_then(|m| m.as_str())))
+                                .map(|s| s.to_string())
+                        })
+                        .unwrap_or_else(|| "BlueCaster's helper couldn't restore the Bluetooth adapter".into());
+                    Err(msg)
+                }
+            }
+            Err(_) => Err(if text.trim().is_empty() { "BlueCaster's helper returned an unexpected response".into() } else { text.trim().to_string() }),
+        }
+    } else {
+        Err("BlueCaster's helper didn't finish returning Bluetooth to Windows".into())
+    };
+    cleanup_broker(&b);
+    result
+}
+
+#[cfg(windows)]
+fn ensure_broker(core: &Core) -> Result<(), String> {
+    if core.bluecaster.inner.lock().broker.is_some() {
         core.bluecaster.invalidate();
         if core.bluecaster.adapter_ready() {
             return Ok(());
         }
-        let driver = driver_exe_path().ok_or("BlueCaster isn't installed (run the BlueCaster setup once).")?;
-        let instance = find_adapter_instance(&driver)?;
-        let res = run_driver_elevated(&driver, &["assign", &instance])?;
-        save_driver_record(&instance, &res);
-        core.bluecaster.invalidate();
-        if core.bluecaster.adapter_ready() {
-            Ok(())
-        } else {
-            Err("Windows accepted the adapter change but BlueCaster still can't reach the adapter. Replug it or restart Windows, then try again.".into())
-        }
+        let stale = core.bluecaster.inner.lock().broker.take();
+        let _ = signal_broker(stale, Duration::from_secs(5));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = core;
-        Err("BlueCaster is only available on Windows".into())
+    let broker = spawn_broker()?;
+    core.bluecaster.inner.lock().broker = Some(broker);
+    core.bluecaster.invalidate();
+    if core.bluecaster.adapter_ready() {
+        Ok(())
+    } else {
+        let b = core.bluecaster.inner.lock().broker.take();
+        let _ = signal_broker(b, Duration::from_secs(8));
+        Err("Windows accepted the adapter change but BlueCaster still can't reach the adapter. Replug it or restart Windows, then try again.".into())
     }
 }
 
-/// Explicit "Give Bluetooth back to Windows" action (one UAC prompt).
+fn abort_broker(core: &Core) {
+    let b = core.bluecaster.inner.lock().broker.take();
+    if b.is_some() {
+        let _ = signal_broker(b, Duration::from_secs(15));
+        core.bluecaster.invalidate();
+    }
+}
+
+/// Give the Bluetooth adapter back to Windows (normal Windows Bluetooth works
+/// again) BEFORE Waddle stops/closes. With the active elevated helper this is
+/// automatic and prompt-free; if the adapter was assigned outside Waddle it
+/// falls back to one UAC prompt.
 fn restore_adapter_to_windows(core: &Core) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let broker = core.bluecaster.inner.lock().broker.take();
+        if broker.is_some() {
+            if let Err(e) = signal_broker(broker, Duration::from_secs(15)) {
+                core.bluecaster.invalidate();
+                if !core.bluecaster.adapter_ready() {
+                    return Ok(());
+                }
+                return Err(format!("Couldn't give Bluetooth back to Windows: {e}"));
+            }
+            for _ in 0..28 {
+                core.bluecaster.invalidate();
+                if !core.bluecaster.adapter_ready() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            return Err("Windows accepted the restore, but the adapter still reports BlueCaster's driver. Replug it or restart Windows.".into());
+        }
         core.bluecaster.invalidate();
         if !core.bluecaster.adapter_ready() {
             return Ok(());
@@ -585,20 +825,24 @@ impl Bluecaster {
 
 // ---------------------------------------------------------------- operations
 
-/// Exit cleanup: close BlueCaster first (no UAC prompt) and persist Waddle's
-/// original output device/mode so the next launch starts from the user's
-/// settings. Uses a bounded try_lock so a hanging UAC adapter dialog can't
-/// stall Waddle's exit.
+/// Exit cleanup: restore the Bluetooth adapter to Windows FIRST (the elevated
+/// helper does this automatically, no UAC prompt), stop BlueCaster's CLI child
+/// and persist Waddle's original output device/mode before exiting. Uses a
+/// bounded try_lock so an in-flight UAC dialog can't stall Waddle's exit; the
+/// helper also notices Waddle's PID disappearing and restores by itself.
 pub fn shutdown_for_exit(core: &Core) {
     let guard = core.bluecaster.op.try_lock();
-    let snapshot = {
+    let (had_activity, snapshot) = {
         let mut inner = core.bluecaster.inner.lock();
+        let had = inner.child.is_some() || inner.broker.is_some() || inner.prev_audio.is_some();
         Bluecaster::stop_child_locked(&mut inner);
-        inner.prev_audio.take()
+        let snap = inner.prev_audio.take();
+        (had, snap)
     };
-    if guard.is_none() {
+    if !had_activity || guard.is_none() {
         return;
     }
+    let _ = restore_adapter_to_windows(core);
     if let Some(snap) = snapshot {
         let mut audio = core.settings.lock().audio.clone();
         audio.device = snap.device;
@@ -709,9 +953,9 @@ fn quit_external_core(core_exe: &Path) {
     std::thread::sleep(Duration::from_millis(120));
 }
 
-/// One-click enable: start BlueCaster's CLI capturing only Waddle's audio.
-/// No UAC prompt: the adapter must already be on BlueCaster's driver (from
-/// BlueCaster's setup or the explicit Send adapter button).
+/// One-click enable: starts the elevated BlueCaster helper (one UAC prompt:
+/// hands the adapter to BlueCaster and later returns it automatically) then
+/// starts BlueCaster's CLI capturing only Waddle's audio.
 pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) -> Result<BluecasterUpdate, String> {
     #[cfg(not(windows))]
     {
@@ -736,13 +980,10 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
             }
         }
 
-        // 1) Adapter must already belong to BlueCaster; never ask for UAC here.
-        core.bluecaster.invalidate();
-        if !core.bluecaster.adapter_ready() {
-            let msg = "The Bluetooth adapter is on Windows' driver, not BlueCaster's. Click \"Send adapter to BlueCaster\" once (Windows asks for admin permission) or run BlueCaster's setup, then turn on BlueCaster again.".to_string();
-            core.bluecaster.inner.lock().last_message = Some(msg.clone());
-            return Err(msg);
-        }
+        // 1) Start the elevated BlueCaster helper: one UAC prompt now; it hands
+        //    the USB Bluetooth adapter to BlueCaster and later returns it to
+        //    Windows automatically (Turn off or Waddle exit, no further prompt).
+        ensure_broker(core)?;
 
         // 2) Quit any resident/external BlueCaster so only our managed CLI owns the adapter.
         quit_external_core(&core_exe);
@@ -763,12 +1004,14 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
         }
         new_audio.output_mode = Some("auto".into()); // shared Windows mixer (capturable)
         if let Err(e) = apply_audio(core, new_audio.clone()) {
+            abort_broker(core);
             return Err(format!("Couldn't switch Waddle to shared output for BlueCaster: {e}"));
         }
         let prefs = crate::settings::BluecasterSettings { device_address: Some(address.clone()), device_name: (!name.is_empty()).then(|| name.clone()), codec: codec.clone() };
         core.settings.lock().bluecaster = prefs;
         if let Err(e) = core.save_settings() {
             let _ = apply_audio(core, old_audio.clone());
+            abort_broker(core);
             return Err(format!("Couldn't save Waddle settings: {e}"));
         }
 
@@ -782,6 +1025,7 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
             Err(e) => {
                 let _ = apply_audio(core, old_audio);
                 let _ = core.save_settings();
+                abort_broker(core);
                 return Err(format!("Couldn't start BlueCaster: {e}"));
             }
         };
@@ -809,9 +1053,11 @@ pub fn start(core: &Core, device_address: &str, device_name: &str, codec: &str) 
         }
         if let Some(st) = early_exit {
             drop(job);
+            std::thread::sleep(Duration::from_millis(120));
             let detail = summarize_log(&log.lock());
             let _ = apply_audio(core, old_audio);
             let _ = core.save_settings();
+            abort_broker(core);
             let msg = if detail.is_empty() { format!("BlueCaster stopped immediately ({st})") } else { format!("BlueCaster couldn't start: {detail}") };
             core.bluecaster.inner.lock().last_message = Some(msg.clone());
             return Err(msg);
@@ -856,8 +1102,9 @@ fn restore_waddle_audio(core: &Core, snap: AudioSnapshot, wait_for_endpoint: boo
     (warnings, device_restored)
 }
 
-/// One-click disable: kill BlueCaster's CLI child (no UAC prompt; the adapter
-/// stays on BlueCaster's driver so the next Turn on is also prompt-free).
+/// One-click disable: stop BlueCaster streaming, then the elevated helper
+/// gives the adapter back to Windows automatically (before Waddle continues,
+/// no UAC prompt) and Waddle restores its previous output device/mode.
 pub fn stop(core: &Core) -> Result<BluecasterUpdate, String> {
     #[cfg(not(windows))]
     {
@@ -876,38 +1123,26 @@ pub fn stop(core: &Core) -> Result<BluecasterUpdate, String> {
             (snap, was)
         };
         let mut warnings: Vec<String> = Vec::new();
+        if let Err(e) = restore_adapter_to_windows(core) {
+            warnings.push(e);
+        }
         if let Some(snap) = snapshot {
-            let (w, device_restored) = restore_waddle_audio(core, snap.clone(), false);
+            let (w, device_restored) = restore_waddle_audio(core, snap.clone(), true);
             warnings.extend(w);
             if !device_restored {
-                // The adapter stays on BlueCaster's driver, so the Bluetooth
-                // endpoint is still gone: keep the original device pending and
-                // apply it when Give Bluetooth back returns the adapter.
                 core.bluecaster.inner.lock().prev_audio = Some(snap);
             }
         }
         let _ = core.save_settings();
         core.bluecaster.invalidate();
         if was_streaming {
-            core.log("system", "BlueCaster: stopped Bluetooth streaming");
+            core.log("system", "BlueCaster: stopped Bluetooth streaming and returned adapter to Windows");
         }
         if let Some(w) = warnings.first() {
             core.bluecaster.inner.lock().last_message = Some(w.clone());
         }
         Ok(make_update(core))
     }
-}
-
-/// Explicit "Send adapter to BlueCaster" button (one UAC prompt).
-pub fn prepare_adapter(core: &Core) -> Result<BluecasterUpdate, String> {
-    let _g = core.bluecaster.op.lock();
-    core.bluecaster.inner.lock().last_message = None;
-    if let Err(e) = assign_adapter_to_bluecaster(core) {
-        core.bluecaster.inner.lock().last_message = Some(e.clone());
-        return Err(e);
-    }
-    core.log("system", "BlueCaster: adapter handed to BlueCaster");
-    Ok(make_update(core))
 }
 
 /// Explicit "Give Bluetooth back to Windows" button (one UAC prompt).

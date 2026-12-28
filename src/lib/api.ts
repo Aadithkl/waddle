@@ -491,7 +491,6 @@ export const api = {
   bluecasterStart: (deviceAddress: string, deviceName: string, codec: string) => invoke<BluecasterUpdate>("bluecaster_start", { deviceAddress, deviceName, codec }),
   bluecasterStop: () => invoke<BluecasterUpdate>("bluecaster_stop"),
   bluecasterRestore: () => invoke<BluecasterUpdate>("bluecaster_restore"),
-  bluecasterPrepare: () => invoke<BluecasterUpdate>("bluecaster_prepare"),
   reanalyzeAll: () => invoke<number>("reanalyze_all"),
   trackProblem: (id: number) => invoke<string | null>("track_problem", { id }),
   retryTrack: (id: number) => invoke<void>("retry_track", { id }),

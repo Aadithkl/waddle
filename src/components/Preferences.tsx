@@ -295,7 +295,7 @@ export function Preferences() {
       if (bcStatus?.streaming) {
         const u = await api.bluecasterStop();
         await refreshBluecaster(u);
-        toast(u.status.message ? `BlueCaster off. ${u.status.message}` : "BlueCaster off — adapter ready (Windows Bluetooth paused)");
+        toast(u.status.message ? `BlueCaster off. ${u.status.message}` : "BlueCaster off — Bluetooth returned to Windows");
       } else {
         const sel = draft.bluecaster ?? bc;
         if (!sel.device_address) {
@@ -320,6 +320,7 @@ export function Preferences() {
     }
   };
   const giveBluetoothBack = async () => {
+    if (bcBusy) return;
     setBcBusy(true);
     try {
       const u = await api.bluecasterRestore();
@@ -327,19 +328,6 @@ export function Preferences() {
       toast("Bluetooth returned to Windows");
     } catch (e) {
       toast(`Bluetooth: ${e}`);
-      api.bluecasterStatus().then(setBcStatus).catch(() => {});
-    } finally {
-      setBcBusy(false);
-    }
-  };
-  const prepareBluecaster = async () => {
-    setBcBusy(true);
-    try {
-      const u = await api.bluecasterPrepare();
-      await refreshBluecaster(u);
-      toast("Bluetooth adapter ready for BlueCaster");
-    } catch (e) {
-      toast(`BlueCaster adapter: ${e}`);
       api.bluecasterStatus().then(setBcStatus).catch(() => {});
     } finally {
       setBcBusy(false);
@@ -487,26 +475,19 @@ export function Preferences() {
                       </Row>
                       <Row
                         label="Bluetooth streaming"
-                        hint="Shared mode only: Waddle keeps playing on its normal output and BlueCaster mirrors Waddle's audio to Bluetooth. Turn on/off and closing Waddle never ask for a Windows prompt; BlueCaster closes automatically."
+                        hint="Shared mode only: Waddle keeps playing on its normal output and BlueCaster mirrors Waddle's audio to Bluetooth. Turning it on asks Windows once for the Bluetooth adapter; turning it off or closing Waddle returns Bluetooth to Windows automatically before BlueCaster stops."
                       >
                         <button
                           type="button"
                           className={`btn small ${bcStatus.streaming ? "" : "primary"}`}
-                          disabled={bcBusy || (!bcStatus.streaming && (!bc.device_address || !bcStatus.adapter_ready))}
+                          disabled={bcBusy || (!bcStatus.streaming && !bc.device_address)}
                           onClick={() => void toggleBluecaster()}
                         >
                           {bcBusy ? "Working…" : bcStatus.streaming ? "Turn off BlueCaster" : "Turn on BlueCaster"}
                         </button>
                       </Row>
-                      {!bcStatus.adapter_ready && !bcStatus.streaming && (
-                        <Row label="Bluetooth adapter" hint="The adapter is on Windows' driver. Send it to BlueCaster once (Windows asks for admin permission); after that Turn on/off and closing Waddle need no prompts.">
-                          <button type="button" className="btn small" disabled={bcBusy} onClick={() => void prepareBluecaster()}>
-                            Send adapter to BlueCaster
-                          </button>
-                        </Row>
-                      )}
                       {bcStatus.adapter_ready && !bcStatus.streaming && (
-                        <Row label="Windows Bluetooth" hint="BlueCaster keeps the adapter ready for quick starts (Windows Bluetooth stays paused). Giving it back to Windows asks for admin permission once.">
+                        <Row label="Windows Bluetooth" hint="BlueCaster still holds the Bluetooth adapter (for example if its helper stopped unexpectedly). Give it back to Windows here; this fallback asks for admin permission once.">
                           <button type="button" className="btn small" disabled={bcBusy} onClick={() => void giveBluetoothBack()}>
                             Give Bluetooth back to Windows
                           </button>
@@ -518,7 +499,7 @@ export function Preferences() {
                             <span className="out-badge shared">BLUETOOTH</span> {bcStatus.device_name ?? "BlueCaster"} · {bcStatus.codec_detail ?? "connecting…"}
                           </>
                         ) : bcStatus.adapter_ready ? (
-                          "BlueCaster is off - adapter ready (Windows Bluetooth paused)"
+                          "BlueCaster is off - adapter still held (Give Bluetooth back to Windows to release it)"
                         ) : (
                           "BlueCaster is off — Windows Bluetooth is active"
                         )}
