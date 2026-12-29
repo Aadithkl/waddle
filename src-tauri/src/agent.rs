@@ -646,6 +646,47 @@ fn write_opencode_isolated_config(core: &Core) -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
+/// The user's global OpenCode data dir (credentials, sessions): `$XDG_DATA_HOME/opencode`
+/// or `~/.local/share/opencode`. Only used as the credential source for Waddle's runs.
+fn opencode_global_data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .map(|p| p.join("opencode"))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".local").join("share").join("opencode"))
+                .filter(|p| p.is_dir())
+        })
+}
+
+/// Copy the global OpenCode credentials into Waddle's data dir (atomic replace) so the
+/// stored OpenCode Go key keeps working. Missing global credentials keep any existing copy.
+fn bridge_opencode_auth(global_auth: &std::path::Path, data_root: &std::path::Path) -> std::io::Result<bool> {
+    let dir = data_root.join("opencode");
+    std::fs::create_dir_all(&dir)?;
+    if !global_auth.is_file() {
+        return Ok(false);
+    }
+    let tmp = dir.join("auth.json.tmp");
+    std::fs::copy(global_auth, &tmp)?;
+    std::fs::rename(&tmp, dir.join("auth.json"))?;
+    Ok(true)
+}
+
+/// Waddle-owned OpenCode data dir: sessions/db and logs stay under Waddle's data_dir
+/// instead of the user's global OpenCode history, with credentials bridged in per run.
+fn write_opencode_isolated_data(core: &Core) -> std::io::Result<PathBuf> {
+    let root = core.data_dir.join("opencode-data");
+    let dir = root.join("opencode");
+    std::fs::create_dir_all(&dir)?;
+    if let Some(global) = opencode_global_data_dir() {
+        bridge_opencode_auth(&global.join("auth.json"), &root)?;
+    }
+    Ok(root)
+}
+
 /// The generated project config for an OpenCode run: the waddle MCP server, the DJ system
 /// prompt as instructions, and a permission deny block matching the Claude path's
 /// --allowedTools/--disallowedTools parity. V2 rules are ordered, last match wins, and
@@ -807,6 +848,14 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
             return;
         }
     };
+    let iso_data = match write_opencode_isolated_data(&core) {
+        Ok(p) => p,
+        Err(e) => {
+            core.dj.lock().agent_running = false;
+            core.log("error", format!("Couldn't prepare the isolated OpenCode data dir: {e}"));
+            return;
+        }
+    };
 
     let mut cmd = Command::new(&info.path);
     cmd.args(["--standalone", "run", "--format", "json", "--auto", "--archived", "--title", "Waddle AI DJ"]);
@@ -821,6 +870,7 @@ fn run_opencode(core: Arc<Core>, prompt: String, label: &'static str) {
     cmd.arg(&prompt)
         .env("PATH", &info.env_path)
         .env("XDG_CONFIG_HOME", &iso_root)
+        .env("XDG_DATA_HOME", &iso_data)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1170,6 +1220,28 @@ mod tests {
         assert!(c.get("plugin").is_none() && c.get("mcp").is_none() && c.get("instructions").is_none() && c.get("skills").is_none());
         let empty = isolated_config_from(None);
         assert_eq!(empty["$schema"], "https://opencode.ai/config.json");
+    }
+
+    #[test]
+    fn opencode_auth_bridge_copies_global_credentials() {
+        let base = std::env::temp_dir().join(format!("waddle-auth-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("global").join("auth.json");
+        let root = base.join("waddle-data");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let body = r#"{"opencode-go":{"type":"api","key":"test-key"}}"#;
+        std::fs::write(&global, body).unwrap();
+        assert!(bridge_opencode_auth(&global, &root).unwrap());
+        let copied = root.join("opencode").join("auth.json");
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), body);
+        // A later global credential update replaces Waddle's copy.
+        std::fs::write(&global, r#"{"opencode-go":{"type":"api","key":"new-key"}}"#).unwrap();
+        assert!(bridge_opencode_auth(&global, &root).unwrap());
+        assert!(std::fs::read_to_string(&copied).unwrap().contains("new-key"));
+        // Missing global auth never deletes Waddle's existing copy.
+        assert!(!bridge_opencode_auth(&base.join("missing.json"), &root).unwrap());
+        assert!(copied.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
