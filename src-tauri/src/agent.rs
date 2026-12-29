@@ -629,16 +629,12 @@ fn write_opencode_isolated_config(core: &Core) -> std::io::Result<PathBuf> {
     let root = core.data_dir.join("opencode-config");
     let dir = root.join("opencode");
     std::fs::create_dir_all(&dir)?;
-    let global_path = std::env::var_os("XDG_CONFIG_HOME")
+    let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .map(|p| p.join("opencode").join("opencode.json"))
-        .filter(|p| p.exists())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".config").join("opencode").join("opencode.json"))
-                .filter(|p| p.exists())
-        });
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("opencode").join("opencode.json"));
+    let home_cfgs = ["HOME", "USERPROFILE"].iter().filter_map(|k| std::env::var_os(k)).map(|h| PathBuf::from(h).join(".config").join("opencode").join("opencode.json"));
+    let global_path = xdg_cfg.into_iter().chain(home_cfgs).find(|p| p.is_file());
     let global = global_path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let tmp = dir.join("opencode.json.tmp");
     std::fs::write(&tmp, isolated_config_from(global.as_ref()).to_string())?;
@@ -649,40 +645,46 @@ fn write_opencode_isolated_config(core: &Core) -> std::io::Result<PathBuf> {
 /// The user's global OpenCode data dir (credentials, sessions): `$XDG_DATA_HOME/opencode`
 /// or `~/.local/share/opencode`. Only used as the credential source for Waddle's runs.
 fn opencode_global_data_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .map(|p| p.join("opencode"))
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|h| PathBuf::from(h).join(".local").join("share").join("opencode"))
-                .filter(|p| p.is_dir())
-        })
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("opencode"));
+    let homes = ["HOME", "USERPROFILE"].iter().filter_map(|k| std::env::var_os(k)).map(|h| PathBuf::from(h).join(".local").join("share").join("opencode"));
+    xdg.into_iter().chain(homes).find(|p| p.is_dir())
 }
 
-/// Copy the global OpenCode credentials into Waddle's data dir (atomic replace) so the
-/// stored OpenCode Go key keeps working. Missing global credentials keep any existing copy.
+/// Copy the global OpenCode credentials into Waddle's data dir (validated JSON, atomic
+/// replace) so the stored OpenCode Go key keeps working. Missing global credentials keep
+/// any existing copy; the copied file holds whatever providers are in the global auth.json.
 fn bridge_opencode_auth(global_auth: &std::path::Path, data_root: &std::path::Path) -> std::io::Result<bool> {
     let dir = data_root.join("opencode");
     std::fs::create_dir_all(&dir)?;
     if !global_auth.is_file() {
         return Ok(false);
     }
+    let body = std::fs::read(global_auth)?;
+    if serde_json::from_slice::<Value>(&body).is_err() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "global auth.json is not valid JSON"));
+    }
     let tmp = dir.join("auth.json.tmp");
-    std::fs::copy(global_auth, &tmp)?;
-    std::fs::rename(&tmp, dir.join("auth.json"))?;
+    std::fs::write(&tmp, &body)?;
+    if let Err(e) = std::fs::rename(&tmp, dir.join("auth.json")) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(true)
 }
 
 /// Waddle-owned OpenCode data dir: sessions/db and logs stay under Waddle's data_dir
 /// instead of the user's global OpenCode history, with credentials bridged in per run.
+/// A transient bridge failure keeps using the previously bridged copy when one exists.
 fn write_opencode_isolated_data(core: &Core) -> std::io::Result<PathBuf> {
     let root = core.data_dir.join("opencode-data");
     let dir = root.join("opencode");
     std::fs::create_dir_all(&dir)?;
     if let Some(global) = opencode_global_data_dir() {
-        bridge_opencode_auth(&global.join("auth.json"), &root)?;
+        if let Err(e) = bridge_opencode_auth(&global.join("auth.json"), &root) {
+            if !dir.join("auth.json").is_file() {
+                return Err(e);
+            }
+        }
     }
     Ok(root)
 }
@@ -1238,6 +1240,11 @@ mod tests {
         std::fs::write(&global, r#"{"opencode-go":{"type":"api","key":"new-key"}}"#).unwrap();
         assert!(bridge_opencode_auth(&global, &root).unwrap());
         assert!(std::fs::read_to_string(&copied).unwrap().contains("new-key"));
+        // A half-written global auth file is rejected and keeps the good copy.
+        std::fs::write(&global, "not json").unwrap();
+        assert!(bridge_opencode_auth(&global, &root).is_err());
+        assert!(std::fs::read_to_string(&copied).unwrap().contains("new-key"));
+        assert!(!root.join("opencode").join("auth.json.tmp").exists());
         // Missing global auth never deletes Waddle's existing copy.
         assert!(!bridge_opencode_auth(&base.join("missing.json"), &root).unwrap());
         assert!(copied.exists());
