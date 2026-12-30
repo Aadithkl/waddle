@@ -1,0 +1,69 @@
+name: Release macOS
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Apple-silicon DMG (unsigned)
+    if: github.repository == 'Aadithkl/waddle'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Generate third-party license notices
+        run: |
+          set -euo pipefail
+          mkdir -p release/out
+          python3 release/third-party.py release/out/THIRD-PARTY.txt
+      - name: Build Waddle.app and DMG (ad-hoc signed)
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          pnpm tauri build --target aarch64-apple-darwin --config release/tauri.json --bundles app,dmg
+      - name: Verify signature and stage DMG + checksum
+        run: |
+          set -euo pipefail
+          app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waddle.app"
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1 | sed -n '1,8p'
+          dmg=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          test -n "$dmg"
+          echo "Built DMG: $dmg"
+          cp "$dmg" release/out/Waddle-apple-silicon.dmg
+          (cd release/out && shasum -a 256 Waddle-apple-silicon.dmg | tee Waddle-apple-silicon.dmg.sha256)
+      - name: Publish GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              --title "Waddle ${tag#v} - macOS (Apple silicon, unsigned preview)" \
+              --notes-file release/notes-1.2-mac.md \
+              release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
+          fi
