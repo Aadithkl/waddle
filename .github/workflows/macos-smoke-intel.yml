@@ -1,0 +1,112 @@
+name: macOS smoke test (Intel build)
+
+on:
+  # workflow_dispatch only becomes dispatchable once this file is on the default branch,
+  # so branch pushes that touch this workflow run it too.
+  push:
+    branches: [feature/audio-output-v12]
+    paths: [".github/workflows/macos-smoke-intel.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Build and launch Waddle (x86_64) on a macOS Intel runner
+    if: github.repository == 'Aadithkl/waddle'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Check out the v1.2.0 source
+        uses: actions/checkout@v4
+        with:
+          ref: v1.2.0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Generate third-party license notices
+        run: |
+          set -euo pipefail
+          mkdir -p release/out
+          python3 release/third-party.py release/out/THIRD-PARTY.txt
+      - name: Build Waddle.app (x86_64, ad-hoc signed)
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: |
+          set -euo pipefail
+          pnpm tauri build --target x86_64-apple-darwin --config release/tauri.json --bundles app
+      - name: Verify the app and list audio devices
+        run: |
+          set -euo pipefail
+          mkdir -p smoke
+          app="src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Waddle.app"
+          codesign --verify --deep --strict "$app"
+          lipo -archs "$app/Contents/MacOS/Waddle" | tee smoke/arch.txt
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
+          system_profiler SPAudioDataType 2>&1 | sed -n '1,60p' | tee smoke/audio-devices.txt
+      - name: Launch Waddle
+        run: |
+          set -euo pipefail
+          app="$PWD/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Waddle.app"
+          open -n "$app"
+          for i in $(seq 1 40); do
+            if pgrep -x Waddle >/dev/null; then echo "Waddle process up after ${i}s"; break; fi
+            sleep 1
+          done
+          pgrep -lf Waddle || echo "Waddle did not start within 40s"
+          sleep 20
+      - name: Inspect process, port, app data and log
+        run: |
+          set -euo pipefail
+          data="$HOME/Library/Application Support/app.djpenguin.desktop"
+          {
+            echo "== process =="
+            pgrep -lf Waddle || true
+            echo "== lsappinfo =="
+            lsappinfo list 2>&1 | grep -i -A3 waddle || true
+            echo "== MCP port 7337 =="
+            lsof -nP -iTCP:7337 -sTCP:LISTEN 2>&1 || echo "port 7337 not listening"
+            curl -sS -m 3 -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:7337/ 2>&1 || true
+            echo "== app data =="
+            ls -la "$data" 2>&1 || true
+            echo "== waddle.log =="
+            tail -n 60 "$data/waddle.log" 2>&1 || true
+          } | tee smoke/state.txt
+          cp "$data/waddle.log" smoke/waddle.log 2>/dev/null || true
+          ls -la "$HOME/Library/Logs/DiagnosticReports" 2>&1 | grep -i waddle || true
+          cp "$HOME"/Library/Logs/DiagnosticReports/Waddle* smoke/ 2>/dev/null || true
+      - name: Screenshot
+        run: |
+          screencapture -x smoke/screen.png 2>&1 || echo "screencapture failed"
+          ls -la smoke 2>&1 || true
+      - name: Quit Waddle
+        if: always()
+        run: |
+          pkill -x Waddle || true
+          sleep 2
+          tail -n 20 "$HOME/Library/Application Support/app.djpenguin.desktop/waddle.log" 2>/dev/null | tee smoke/exit-log.txt || true
+      - name: Upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: waddle-macos-smoke-intel
+          path: |
+            smoke/*.png
+            smoke/*.txt
+            smoke/*.log
+            smoke/*.ips
+          if-no-files-found: ignore
