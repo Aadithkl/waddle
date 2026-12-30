@@ -6,7 +6,11 @@ Your AI DJ copilot. Describe the set you want ("liquid DnB, start mellow, build 
 
 [Download Waddle for Mac](https://github.com/hackyguru/waddle/releases/latest/download/Waddle-apple-silicon.dmg) (Apple silicon, macOS 13.3 or newer), open it and drag Waddle to Applications. To use the AI DJ, install Claude Code or OpenCode, or configure an OpenAI / OpenAI-compatible endpoint (see **AI providers** below).
 
-### Windows version (this fork, v1.1.2)
+### macOS build (this fork, v1.2.0)
+
+[Download Waddle 1.2 for Mac (unsigned preview)](https://github.com/Aadithkl/waddle/releases/latest/download/Waddle-apple-silicon.dmg) - Apple silicon, macOS 13.3 or newer. It is built on GitHub Actions by `.github/workflows/release-mac.yml` when a `v*` tag is pushed, and it is not signed or notarized: on first launch right-click Waddle in Applications and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/Waddle.app`). On macOS the CoreAudio shared output path is used; the WASAPI exclusive mode and BlueCaster are Windows-only.
+
+### Windows version (this fork, v1.2.0)
 
 What v1.1 adds on Windows (all changes are `cfg`-guarded so the macOS paths stay as they were):
 
@@ -22,7 +26,7 @@ Build the Windows installer from source:
 
 ```powershell
 pnpm install
-pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.1.2_x64-setup.exe
+pnpm tauri build --bundles nsis    # → src-tauri/target/release/bundle/nsis/Waddle_1.2.0_x64-setup.exe
 ```
 
 Prerequisites for the full feature set on Windows: the WebView2 runtime (built into Windows 11), [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`) for video export and streaming, [yt-dlp](https://github.com/yt-dlp/yt-dlp) (`pip install yt-dlp`) for YouTube, one AI (OpenCode, Claude Code, or an OpenAI / OpenAI-compatible key) for the AI DJ, and a free `JAMENDO_CLIENT_ID` for Jamendo (devportal.jamendo.com).
@@ -86,7 +90,7 @@ Prerequisites: Rust (stable), Node 20+ and pnpm. To use the AI DJ, install one o
 pnpm install
 pnpm tauri dev      # development
 pnpm tauri build    # .app / .dmg in src-tauri/target/release/bundle (macOS)
-                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.1.2_x64-setup.exe
+                     # on Windows: pnpm tauri build --bundles nsis → Waddle_1.2.0_x64-setup.exe
 ```
 
 1. Click **+ Add music folder**. Each track is analyzed locally for BPM, beat grid, downbeats, key (Camelot), energy and phrase sections.
@@ -100,6 +104,8 @@ The landing page is a Next.js app in `web/` (`cd web && pnpm install && pnpm dev
 ## Releasing
 
 `release/build.sh` builds, signs, notarizes and packs `release/out/Waddle-apple-silicon.dmg`. It needs a Developer ID Application certificate and a saved notarization login (see the top of the script). Raise `version` in `src-tauri/tauri.conf.json` first, and keep the file name: the download links point at it.
+
+On the fork (`Aadithkl/waddle`), pushing a `v*` tag runs `.github/workflows/release-mac.yml` instead: GitHub Actions builds an ad-hoc signed Apple-silicon build (no Developer ID, no notarization), stages `Waddle-apple-silicon.dmg` and its `.sha256`, and publishes a pre-release with the notes from `release/notes-1.2-mac.md`. `.github/workflows/macos.yml` runs the frontend build and `cargo test` on a macOS runner for every push and pull request.
 
 ## Play this next
 
