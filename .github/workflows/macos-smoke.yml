@@ -54,12 +54,14 @@ jobs:
       - name: Launch Waddle
         run: |
           set -euo pipefail
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' /Applications/Waddle.app/Contents/Info.plist)
+          echo "CFBundleExecutable=$exe"
           open -n /Applications/Waddle.app
           for i in $(seq 1 40); do
-            if pgrep -x Waddle >/dev/null; then echo "Waddle process up after ${i}s"; break; fi
+            if pgrep -x "$exe" >/dev/null; then echo "Waddle ($exe) process up after ${i}s"; break; fi
             sleep 1
           done
-          pgrep -lf Waddle || echo "Waddle did not start within 40s"
+          pgrep -lf "$exe" || echo "Waddle did not start within 40s"
           sleep 20
       - name: Inspect process, port, app data and log
         run: |
@@ -67,7 +69,7 @@ jobs:
           data="$HOME/Library/Application Support/app.djpenguin.desktop"
           {
             echo "== process =="
-            pgrep -lf Waddle || true
+            pgrep -lf djpenguin || true
             echo "== lsappinfo =="
             lsappinfo list 2>&1 | grep -i -A3 waddle || true
             echo "== MCP port 7337 =="
@@ -88,7 +90,7 @@ jobs:
       - name: Quit Waddle
         if: always()
         run: |
-          pkill -x Waddle || true
+          pkill -x djpenguin || true
           sleep 2
           tail -n 20 "$HOME/Library/Application Support/app.djpenguin.desktop/waddle.log" 2>/dev/null | tee smoke/exit-log.txt || true
       - name: Upload smoke artifacts
