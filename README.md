@@ -8,7 +8,7 @@ Your AI DJ copilot. Describe the set you want ("liquid DnB, start mellow, build 
 
 ### macOS build (this fork, v1.2.0)
 
-[Download Waddle 1.2.0 for Mac (unsigned preview)](https://github.com/Aadithkl/waddle/releases/download/v1.2.0/Waddle-apple-silicon.dmg) - Apple silicon, macOS 13.3 or newer (all fork releases: [Aadithkl/waddle releases](https://github.com/Aadithkl/waddle/releases)). It is built on GitHub Actions by `.github/workflows/release-mac.yml` when a `v*` tag is pushed, and it is not signed or notarized: on first launch approve it in **System Settings → Privacy & Security → Open Anyway** (macOS 15+) or right-click Waddle in Applications and choose **Open** (macOS 13-14), or run `xattr -dr com.apple.quarantine /Applications/Waddle.app`. On macOS the CoreAudio shared output path is used; the WASAPI exclusive mode and BlueCaster are Windows-only.
+[Download Waddle 1.2.0 for Mac (unsigned preview)](https://github.com/Aadithkl/waddle/releases/download/v1.2.0/Waddle-apple-silicon.dmg) - Apple silicon, macOS 13.3 or newer (all fork releases: [Aadithkl/waddle releases](https://github.com/Aadithkl/waddle/releases)). It is built on GitHub Actions by `.github/workflows/release-mac.yml` when a `v<version>` tag is pushed or the workflow is dispatched with a `tag`, and it is not signed or notarized: on first launch approve it in **System Settings → Privacy & Security → Open Anyway** (macOS 15+) or right-click Waddle in Applications and choose **Open** (macOS 13-14), or run `xattr -dr com.apple.quarantine /Applications/Waddle.app`. On macOS the CoreAudio shared output path is used; the WASAPI exclusive mode and BlueCaster are Windows-only.
 
 ### Windows version (this fork, v1.2.0)
 

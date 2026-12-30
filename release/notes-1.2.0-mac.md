@@ -1,6 +1,6 @@
 Waddle 1.2.0 for Apple silicon (macOS 13.3 or newer). Built on GitHub Actions from this fork's `feature/audio-output-v12` branch.
 
-**This build is unsigned and not notarized.** On first launch, right-click Waddle in Applications and choose **Open**, or run:
+**This build is unsigned and not notarized.** On first launch, approve it in **System Settings → Privacy & Security → Open Anyway** (macOS 15+) or right-click Waddle in Applications and choose **Open** (macOS 13-14), or run:
 
     xattr -dr com.apple.quarantine /Applications/Waddle.app
 
