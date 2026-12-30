@@ -660,11 +660,18 @@ fn bridge_opencode_auth(global_auth: &std::path::Path, data_root: &std::path::Pa
         return Ok(false);
     }
     let body = std::fs::read(global_auth)?;
-    if serde_json::from_slice::<Value>(&body).is_err() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "global auth.json is not valid JSON"));
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(map)) if !map.is_empty() => {}
+        _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "global auth.json is not a non-empty JSON object")),
     }
     let tmp = dir.join("auth.json.tmp");
     std::fs::write(&tmp, &body)?;
+    // Keep credentials private on Unix (Windows inherits the user's AppData ACL).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
     if let Err(e) = std::fs::rename(&tmp, dir.join("auth.json")) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -1245,6 +1252,9 @@ mod tests {
         assert!(bridge_opencode_auth(&global, &root).is_err());
         assert!(std::fs::read_to_string(&copied).unwrap().contains("new-key"));
         assert!(!root.join("opencode").join("auth.json.tmp").exists());
+        std::fs::write(&global, "{}").unwrap();
+        assert!(bridge_opencode_auth(&global, &root).is_err());
+        assert!(std::fs::read_to_string(&copied).unwrap().contains("new-key"));
         // Missing global auth never deletes Waddle's existing copy.
         assert!(!bridge_opencode_auth(&base.join("missing.json"), &root).unwrap());
         assert!(copied.exists());
