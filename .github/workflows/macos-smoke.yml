@@ -1,0 +1,93 @@
+name: macOS smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag whose DMG to launch (for example v1.2.0)"
+        required: true
+        default: "v1.2.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Launch Waddle.app on a macOS GUI runner
+    if: github.repository == 'Aadithkl/waddle'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify the released DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p smoke
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p 'Waddle-apple-silicon.dmg' -p 'Waddle-apple-silicon.dmg.sha256' -D smoke
+          (cd smoke && shasum -a 256 -c Waddle-apple-silicon.dmg.sha256)
+      - name: Install the app
+        run: |
+          set -euo pipefail
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/waddle-dmg smoke/Waddle-apple-silicon.dmg
+          rm -rf /Applications/Waddle.app
+          cp -R /tmp/waddle-dmg/Waddle.app /Applications/Waddle.app
+          hdiutil detach /tmp/waddle-dmg
+          xattr -dr com.apple.quarantine /Applications/Waddle.app || true
+          codesign --verify --deep --strict /Applications/Waddle.app
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Waddle.app/Contents/Info.plist
+      - name: Audio devices on the runner
+        run: |
+          system_profiler SPAudioDataType 2>&1 | sed -n '1,60p' | tee smoke/audio-devices.txt
+      - name: Launch Waddle
+        run: |
+          set -euo pipefail
+          open -n /Applications/Waddle.app
+          for i in $(seq 1 40); do
+            if pgrep -x Waddle >/dev/null; then echo "Waddle process up after ${i}s"; break; fi
+            sleep 1
+          done
+          pgrep -lf Waddle || { echo "Waddle did not start"; exit 1; }
+          sleep 20
+      - name: Inspect process, port, app data and log
+        run: |
+          set -euo pipefail
+          data="$HOME/Library/Application Support/app.djpenguin.desktop"
+          {
+            echo "== process =="
+            pgrep -lf Waddle || true
+            echo "== lsappinfo =="
+            lsappinfo list 2>&1 | grep -i -A3 waddle || true
+            echo "== MCP port 7337 =="
+            lsof -nP -iTCP:7337 -sTCP:LISTEN 2>&1 || echo "port 7337 not listening"
+            curl -sS -m 3 -o /dev/null -w "HTTP %{http_code}\n" http://127.0.0.1:7337/ 2>&1 || true
+            echo "== app data =="
+            ls -la "$data" 2>&1 || true
+            echo "== waddle.log =="
+            tail -n 60 "$data/waddle.log" 2>&1 || true
+          } | tee smoke/state.txt
+          cp "$data/waddle.log" smoke/waddle.log 2>/dev/null || true
+      - name: Screenshot
+        run: |
+          screencapture -x smoke/screen.png 2>&1 || echo "screencapture failed"
+          ls -la smoke 2>&1 || true
+      - name: Quit Waddle
+        if: always()
+        run: |
+          pkill -x Waddle || true
+          sleep 2
+          tail -n 20 "$HOME/Library/Application Support/app.djpenguin.desktop/waddle.log" 2>/dev/null | tee smoke/exit-log.txt || true
+      - name: Upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: waddle-macos-smoke
+          path: smoke/
+          if-no-files-found: ignore
