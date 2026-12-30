@@ -1,6 +1,11 @@
 name: macOS smoke test
 
 on:
+  # workflow_dispatch only becomes dispatchable once this file is on the default branch,
+  # so branch pushes that touch the smoke workflow run it too.
+  push:
+    branches: [feature/audio-output-v12]
+    paths: [".github/workflows/macos-smoke.yml"]
   workflow_dispatch:
     inputs:
       tag:
@@ -19,7 +24,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_TAG: ${{ inputs.tag || 'v1.2.0' }}
     steps:
       - uses: actions/checkout@v4
         with:
