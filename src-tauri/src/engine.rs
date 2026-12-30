@@ -2250,7 +2250,6 @@ fn open_stream(
         crate::audio_out::OutputPlan::UnsupportedCue => {
             return Err(anyhow!("exclusive output is stereo-only and can't carry a separate cue output — use output_mode \"auto\" or \"shared\""));
         }
-        crate::audio_out::OutputPlan::Unavailable => return Err(anyhow!("exclusive output is only implemented on Windows")),
     }
     open_shared_stream(engine, status, cfg, dead)
 }

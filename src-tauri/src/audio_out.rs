@@ -64,8 +64,6 @@ pub enum OutputPlan {
     Shared,
     /// Explicit exclusive was requested while cue/extra routing needs the shared path.
     UnsupportedCue,
-    /// Explicit exclusive was requested on a platform without the exclusive backend.
-    Unavailable,
 }
 
 /// Virtual cable / loopback endpoints (VB-CABLE, VoiceMeeter, Virtual Audio
@@ -126,8 +124,11 @@ pub fn plan_output(mode: OutputMode, stereo_only: bool, windows: bool, _virtual_
     if mode != OutputMode::Exclusive {
         return OutputPlan::Shared;
     }
+    // WASAPI exclusive exists only on Windows. A settings file carried over from
+    // a Windows machine can still say "exclusive"; off Windows fall back to the
+    // shared CoreAudio path instead of refusing to play.
     if !windows {
-        return OutputPlan::Unavailable;
+        return OutputPlan::Shared;
     }
     if !stereo_only {
         return OutputPlan::UnsupportedCue;
@@ -824,7 +825,7 @@ mod tests {
     #[test]
     fn output_plan_covers_every_mode_and_routing() {
         use OutputMode::{Auto, Exclusive, Shared};
-        use OutputPlan::{Shared as PathShared, TryExclusive, Unavailable, UnsupportedCue};
+        use OutputPlan::{Shared as PathShared, TryExclusive, UnsupportedCue};
         // Auto and shared are always concurrent-safe shared mixer, even on Windows
         // stereo endpoints (so videos/browsers/BlueCaster keep working while Waddle is live)
         assert_eq!(plan_output(Auto, true, true, false), PathShared);
@@ -838,14 +839,15 @@ mod tests {
         assert_eq!(plan_output(Exclusive, true, true, false), TryExclusive);
         assert_eq!(plan_output(Exclusive, false, true, false), UnsupportedCue);
         assert_eq!(plan_output(Exclusive, true, true, true), TryExclusive);
-        // Other platforms never try exclusive
+        // Other platforms never try exclusive: even an explicit "exclusive" from a
+        // synced Windows profile falls back to shared output instead of failing.
         assert_eq!(plan_output(Auto, true, false, false), PathShared);
         assert_eq!(plan_output(Auto, false, false, false), PathShared);
         assert_eq!(plan_output(Auto, true, false, true), PathShared);
         assert_eq!(plan_output(Shared, true, false, false), PathShared);
         assert_eq!(plan_output(Shared, false, false, false), PathShared);
-        assert_eq!(plan_output(Exclusive, true, false, false), Unavailable);
-        assert_eq!(plan_output(Exclusive, false, false, false), Unavailable);
+        assert_eq!(plan_output(Exclusive, true, false, false), PathShared);
+        assert_eq!(plan_output(Exclusive, false, false, false), PathShared);
     }
 
     #[test]
