@@ -2,10 +2,14 @@ name: Release macOS
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-mac-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -15,6 +19,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -28,6 +34,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Check tag matches the app version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          conf=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          pkg=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
+          if [ "$tag" != "$conf" ] || [ "$tag" != "$pkg" ]; then
+            echo "Tag v${tag} does not match tauri.conf.json ${conf} / package.json ${pkg}" >&2
+            exit 1
+          fi
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
       - name: Generate third-party license notices
@@ -47,7 +63,7 @@ jobs:
           app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Waddle.app"
           codesign --verify --deep --strict "$app"
           codesign -dv "$app" 2>&1 | sed -n '1,8p'
-          dmg=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          dmg=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
           test -n "$dmg"
           echo "Built DMG: $dmg"
           cp "$dmg" release/out/Waddle-apple-silicon.dmg
@@ -58,12 +74,23 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          notes="release/notes-${tag#v}-mac.md"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_pre=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+            if [ "$is_pre" != "true" ]; then
+              echo "Release $tag is not a pre-release; refusing to overwrite its assets" >&2
+              exit 1
+            fi
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
+          elif [ -f "$notes" ]; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+              --title "Waddle ${tag#v} - macOS (Apple silicon, unsigned preview)" \
+              --notes-file "$notes" \
               release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
               --title "Waddle ${tag#v} - macOS (Apple silicon, unsigned preview)" \
-              --notes-file release/notes-1.2-mac.md \
+              --generate-notes \
               release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
           fi

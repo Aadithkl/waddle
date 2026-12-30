@@ -8,7 +8,7 @@ Your AI DJ copilot. Describe the set you want ("liquid DnB, start mellow, build 
 
 ### macOS build (this fork, v1.2.0)
 
-[Download Waddle 1.2 for Mac (unsigned preview)](https://github.com/Aadithkl/waddle/releases/latest/download/Waddle-apple-silicon.dmg) - Apple silicon, macOS 13.3 or newer. It is built on GitHub Actions by `.github/workflows/release-mac.yml` when a `v*` tag is pushed, and it is not signed or notarized: on first launch right-click Waddle in Applications and choose **Open** (or run `xattr -dr com.apple.quarantine /Applications/Waddle.app`). On macOS the CoreAudio shared output path is used; the WASAPI exclusive mode and BlueCaster are Windows-only.
+[Download Waddle 1.2.0 for Mac (unsigned preview)](https://github.com/Aadithkl/waddle/releases/download/v1.2.0/Waddle-apple-silicon.dmg) - Apple silicon, macOS 13.3 or newer (all fork releases: [Aadithkl/waddle releases](https://github.com/Aadithkl/waddle/releases)). It is built on GitHub Actions by `.github/workflows/release-mac.yml` when a `v*` tag is pushed, and it is not signed or notarized: on first launch approve it in **System Settings → Privacy & Security → Open Anyway** (macOS 15+) or right-click Waddle in Applications and choose **Open** (macOS 13-14), or run `xattr -dr com.apple.quarantine /Applications/Waddle.app`. On macOS the CoreAudio shared output path is used; the WASAPI exclusive mode and BlueCaster are Windows-only.
 
 ### Windows version (this fork, v1.2.0)
 
@@ -105,7 +105,7 @@ The landing page is a Next.js app in `web/` (`cd web && pnpm install && pnpm dev
 
 `release/build.sh` builds, signs, notarizes and packs `release/out/Waddle-apple-silicon.dmg`. It needs a Developer ID Application certificate and a saved notarization login (see the top of the script). Raise `version` in `src-tauri/tauri.conf.json` first, and keep the file name: the download links point at it.
 
-On the fork (`Aadithkl/waddle`), pushing a `v*` tag runs `.github/workflows/release-mac.yml` instead: GitHub Actions builds an ad-hoc signed Apple-silicon build (no Developer ID, no notarization), stages `Waddle-apple-silicon.dmg` and its `.sha256`, and publishes a pre-release with the notes from `release/notes-1.2-mac.md`. `.github/workflows/macos.yml` runs the frontend build and `cargo test` on a macOS runner for every push and pull request.
+On the fork (`Aadithkl/waddle`), pushing a `v<version>` tag runs `.github/workflows/release-mac.yml` instead: it checks that the tag matches `tauri.conf.json` and `package.json`, builds an ad-hoc signed Apple-silicon build (no Developer ID, no notarization), stages `Waddle-apple-silicon.dmg` and its `.sha256`, and publishes a pre-release with the notes from `release/notes-<version>-mac.md` (generated release notes when that file is absent). A rerun only replaces assets of an existing pre-release, never a signed release. `.github/workflows/macos.yml` runs the frontend build and `cargo test` on a macOS runner for every push and pull request.
 
 ## Play this next
 
