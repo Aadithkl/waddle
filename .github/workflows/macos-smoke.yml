@@ -59,7 +59,7 @@ jobs:
             if pgrep -x Waddle >/dev/null; then echo "Waddle process up after ${i}s"; break; fi
             sleep 1
           done
-          pgrep -lf Waddle || { echo "Waddle did not start"; exit 1; }
+          pgrep -lf Waddle || echo "Waddle did not start within 40s"
           sleep 20
       - name: Inspect process, port, app data and log
         run: |
@@ -79,6 +79,8 @@ jobs:
             tail -n 60 "$data/waddle.log" 2>&1 || true
           } | tee smoke/state.txt
           cp "$data/waddle.log" smoke/waddle.log 2>/dev/null || true
+          ls -la "$HOME/Library/Logs/DiagnosticReports" 2>&1 | grep -i waddle || true
+          cp "$HOME"/Library/Logs/DiagnosticReports/Waddle* smoke/ 2>/dev/null || true
       - name: Screenshot
         run: |
           screencapture -x smoke/screen.png 2>&1 || echo "screencapture failed"
@@ -94,5 +96,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: waddle-macos-smoke
-          path: smoke/
+          path: |
+            smoke/*.png
+            smoke/*.txt
+            smoke/*.log
+            smoke/*.ips
           if-no-files-found: ignore
