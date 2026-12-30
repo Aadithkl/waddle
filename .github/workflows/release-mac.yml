@@ -3,23 +3,32 @@ name: Release macOS
 on:
   push:
     tags: ["v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (for example v1.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-mac-${{ github.ref }}
+  group: release-mac-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Build and publish Apple-silicon DMG (unsigned)
     if: github.repository == 'Aadithkl/waddle'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 120
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
@@ -37,11 +46,11 @@ jobs:
       - name: Check tag matches the app version
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG#v}"
           conf=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           pkg=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
           if [ "$tag" != "$conf" ] || [ "$tag" != "$pkg" ]; then
-            echo "Tag v${tag} does not match tauri.conf.json ${conf} / package.json ${pkg}" >&2
+            echo "Tag ${RELEASE_TAG} does not match tauri.conf.json ${conf} / package.json ${pkg}" >&2
             exit 1
           fi
       - name: Install frontend dependencies
@@ -73,8 +82,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          notes="release/notes-${tag#v}-mac.md"
+          tag="$RELEASE_TAG"
+          ver="${tag#v}"
+          notes="release/notes-${ver}-mac.md"
+          if [ ! -f "$notes" ]; then
+            notes="release/notes-${ver%.*}-mac.md"
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             is_pre=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
             if [ "$is_pre" != "true" ]; then
@@ -85,12 +98,12 @@ jobs:
               release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
           elif [ -f "$notes" ]; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-              --title "Waddle ${tag#v} - macOS (Apple silicon, unsigned preview)" \
+              --title "Waddle ${ver} - macOS (Apple silicon, unsigned preview)" \
               --notes-file "$notes" \
               release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-              --title "Waddle ${tag#v} - macOS (Apple silicon, unsigned preview)" \
+              --title "Waddle ${ver} - macOS (Apple silicon, unsigned preview)" \
               --generate-notes \
               release/out/Waddle-apple-silicon.dmg release/out/Waddle-apple-silicon.dmg.sha256
           fi
